@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -27,10 +29,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.EventNote
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.Remove
@@ -157,7 +159,11 @@ fun ScheduleStopBottomSheet(
         AlertDialog(
             onDismissRequest = { showStartPicker = false },
             title = { Text("Start Time") },
-            text = { TimePicker(state = state) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    TimePicker(state = state)
+                }
+            },
             confirmButton = {
                 Button(onClick = {
                     val dur = (endMin - startMin).coerceAtLeast(30)
@@ -175,7 +181,11 @@ fun ScheduleStopBottomSheet(
         AlertDialog(
             onDismissRequest = { showEndPicker = false },
             title = { Text("End Time") },
-            text = { TimePicker(state = state) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    TimePicker(state = state)
+                }
+            },
             confirmButton = {
                 Button(onClick = {
                     val picked = state.hour * 60 + state.minute
@@ -210,8 +220,11 @@ fun ScheduleStopBottomSheet(
     ) {
         Column(
             modifier = Modifier
+                .widthIn(max = 640.dp)
                 .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
                 .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -525,7 +538,7 @@ fun ScheduleStopBottomSheet(
                     .heightIn(min = 50.dp)
                     .testTag("schedule_save_button")
             ) {
-                Icon(Icons.Rounded.EventNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Rounded.EventNote, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(if (editingItem == null) "Save to Day $dayIndex" else "Update Stop")
             }
@@ -538,6 +551,7 @@ fun ScheduleStopBottomSheet(
 fun CreateOrEditTripDialog(
     initialTrip: TripEntity? = null,
     defaultAreaLabel: String,
+    maxScheduledDay: Int = 1,
     onSave: (title: String, areaLabel: String, startDateEpochDay: Long, dayCount: Int, notes: String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -570,7 +584,12 @@ fun CreateOrEditTripDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initialTrip == null) "New Multi-Day Trip" else "Edit Trip") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -621,6 +640,13 @@ fun CreateOrEditTripDialog(
                             }
                         }
                     }
+                }
+                if (initialTrip != null && dayCount < maxScheduledDay) {
+                    Text(
+                        text = "Stops on Day ${dayCount + 1}–$maxScheduledDay will automatically move to Day $dayCount.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
                 }
                 OutlinedTextField(
                     value = notes,

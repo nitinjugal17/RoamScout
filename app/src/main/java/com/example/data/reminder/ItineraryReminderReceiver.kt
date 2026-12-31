@@ -47,6 +47,8 @@ class ItineraryReminderReceiver : BroadcastReceiver() {
             .setSmallIcon(R.drawable.ic_stat_roam)
             .setContentTitle(title)
             .setContentText(subtitle)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(subtitle))
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(tapPending)

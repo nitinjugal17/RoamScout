@@ -24,6 +24,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.EventNote
+import androidx.compose.material.icons.automirrored.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CalendarMonth
@@ -31,7 +33,6 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.EventNote
 import androidx.compose.material.icons.rounded.Luggage
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -40,7 +41,6 @@ import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.StickyNote2
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -84,8 +84,11 @@ import com.example.data.local.WeatherForecastEntity
 import com.example.data.model.AppPreferences
 import com.example.data.model.NetworkStatus
 import com.example.ui.Formatters
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.runtime.LaunchedEffect
 import com.example.ui.components.AddEditExpenseSheet
 import com.example.ui.components.CreateOrEditTripDialog
 import com.example.ui.components.DayExpenseLoggerCard
@@ -104,6 +107,10 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import kotlinx.coroutines.launch
 
 @Composable
@@ -147,6 +154,7 @@ fun ItineraryScreen(
     expenseCount: Int = 0,
     tripExpenses: List<ExpenseEntity> = emptyList(),
     currencyRates: List<CurrencyRateEntity> = emptyList(),
+    tripMembers: List<com.example.data.local.TripMemberEntity> = emptyList(),
     onSaveExpense: (
         title: String,
         category: String,
@@ -154,8 +162,13 @@ fun ItineraryScreen(
         currencyCode: String,
         dayIndex: Int,
         notes: String,
-        existingId: Long
-    ) -> Unit = { _, _, _, _, _, _, _ -> },
+        existingId: Long,
+        paidByMemberId: Long?,
+        splitMode: String,
+        splitMemberIds: String,
+        splitSharesJson: String,
+        tags: String
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _, _ -> },
     onDeleteExpense: (Long) -> Unit = {},
     onSetDailyLimit: (Double) -> Unit = {},
     onOpenExpenses: () -> Unit = {},
@@ -166,6 +179,9 @@ fun ItineraryScreen(
     isRefreshingWeather: Boolean = false,
     isOffline: Boolean = false,
     onRefreshWeather: () -> Unit = {},
+    tourStoriesCount: Int = 0,
+    onOpenStories: () -> Unit = {},
+    onOpenTools: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -178,6 +194,9 @@ fun ItineraryScreen(
     var preselectedPlace by remember { mutableStateOf<PlaceEntity?>(null) }
     var editingItem by remember { mutableStateOf<ItineraryItemEntity?>(null) }
     var dayFilter by remember { mutableStateOf(DayStopFilter.ALL) }
+    LaunchedEffect(activeTrip?.id) {
+        dayFilter = DayStopFilter.ALL
+    }
     var showExpenseSheet by remember { mutableStateOf(false) }
     var editingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
     var prefillExpenseTitle by remember { mutableStateOf("") }
@@ -290,9 +309,13 @@ fun ItineraryScreen(
     }
 
     editingTrip?.let { target ->
+        val maxScheduledDay = remember(tripItems, target.id) {
+            tripItems.filter { it.tripId == target.id }.maxOfOrNull { it.dayIndex } ?: 1
+        }
         CreateOrEditTripDialog(
             initialTrip = target,
             defaultAreaLabel = target.areaLabel,
+            maxScheduledDay = maxScheduledDay,
             onSave = { title, area, startDay, days, notes ->
                 onUpdateTrip(target.id, title, area, startDay, days, notes)
             },
@@ -343,11 +366,12 @@ fun ItineraryScreen(
             defaultDayIndex = selectedDayIndex,
             maxDays = (activeTrip?.dayCount ?: selectedDayIndex).coerceAtLeast(1),
             currencies = currencyRates,
+            members = tripMembers,
             dailySpendingLimit = prefs.dailySpendingLimit,
             existingExpenses = tripExpenses,
             initialTitle = prefillExpenseTitle,
             initialCategory = prefillExpenseCategory,
-            onSave = { title, category, amount, currencyCode, dayIdx, notes ->
+            onSave = { title, category, amount, currencyCode, dayIdx, notes, payerId, splitMode, splitIds, sharesJson, tags ->
                 onSaveExpense(
                     title,
                     category,
@@ -355,7 +379,12 @@ fun ItineraryScreen(
                     currencyCode,
                     dayIdx,
                     notes,
-                    currentEditing?.id ?: 0L
+                    currentEditing?.id ?: 0L,
+                    payerId,
+                    splitMode,
+                    splitIds,
+                    sharesJson,
+                    tags
                 )
             },
             onDelete = if (currentEditing != null) {
@@ -406,7 +435,11 @@ fun ItineraryScreen(
                                     putExtra(Intent.EXTRA_SUBJECT, "Roam Scout Itinerary")
                                     putExtra(Intent.EXTRA_TEXT, json)
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Share Itinerary JSON"))
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(intent, "Share Itinerary JSON"))
+                                }.onFailure {
+                                    android.widget.Toast.makeText(context, "No app available to share JSON", android.widget.Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         modifier = Modifier.testTag("itinerary_share_button")
@@ -418,6 +451,12 @@ fun ItineraryScreen(
                         modifier = Modifier.testTag("itinerary_new_trip_button")
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = "Create new trip")
+                    }
+                    IconButton(
+                        onClick = onOpenTools,
+                        modifier = Modifier.testTag("itinerary_tools_button")
+                    ) {
+                        Icon(Icons.Rounded.Apps, contentDescription = "Tools & Settings")
                     }
                 }
             }
@@ -467,7 +506,7 @@ fun ItineraryScreen(
                                     .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Rounded.EventNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
+                                Icon(Icons.AutoMirrored.Rounded.EventNote, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
                             }
                             Spacer(Modifier.height(14.dp))
                             Text("Plan your days offline", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
@@ -510,7 +549,7 @@ fun ItineraryScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(activeTrip.title, style = MaterialTheme.typography.titleLarge)
                                     Text(
-                                        "${activeTrip.areaLabel} · ${activeTrip.dayCount} days · Starts ${Formatters.formatEpochDay(activeTrip.startDateEpochDay)}",
+                                        "${activeTrip.areaLabel} · ${activeTrip.dayCount} ${if (activeTrip.dayCount == 1) "day" else "days"} · Starts ${Formatters.formatEpochDay(activeTrip.startDateEpochDay)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -537,7 +576,7 @@ fun ItineraryScreen(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(Icons.Rounded.OfflinePin, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
-                                        Text("${tripItems.size} stops", style = MaterialTheme.typography.labelSmall)
+                                        Text("${tripItems.size} ${if (tripItems.size == 1) "stop" else "stops"}", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                                 Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
@@ -547,15 +586,15 @@ fun ItineraryScreen(
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         Icon(Icons.Rounded.NotificationsActive, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(14.dp))
-                                        Text("$reminderCount alerts", style = MaterialTheme.typography.labelSmall)
+                                        Text("$reminderCount ${if (reminderCount == 1) "alert" else "alerts"}", style = MaterialTheme.typography.labelSmall)
                                     }
                                 }
                                 if (tripItems.isNotEmpty()) {
-                                    Surface(color = PositiveEmeraldContainer, shape = RoundedCornerShape(8.dp)) {
+                                    Surface(color = positiveContainerColor(), shape = RoundedCornerShape(8.dp)) {
                                         Text(
                                             "$completedCount/${tripItems.size} done",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PositiveEmerald,
+                                            color = positiveContentColor(),
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         )
                                     }
@@ -657,7 +696,7 @@ fun ItineraryScreen(
                 item {
                     AnimatedVisibility(visible = overlapsCount > 0) {
                         Surface(
-                            color = WarningGoldContainer,
+                            color = warningContainerColor(),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -666,11 +705,11 @@ fun ItineraryScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Icon(Icons.Rounded.Warning, contentDescription = null, tint = WarningGold, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.Warning, contentDescription = null, tint = warningContentColor(), modifier = Modifier.size(18.dp))
                                 Text(
                                     text = "$overlapsCount overlap${if (overlapsCount == 1) "" else "s"} on Day $selectedDayIndex.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = WarningGold,
+                                    color = warningContentColor(),
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(
@@ -683,9 +722,9 @@ fun ItineraryScreen(
                                         .heightIn(min = 48.dp)
                                         .testTag("fix_overlaps_button")
                                 ) {
-                                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = WarningGold, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = warningContentColor(), modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Fix", color = WarningGold)
+                                    Text("Fix", color = warningContentColor())
                                 }
                             }
                         }
@@ -859,6 +898,10 @@ fun ItineraryScreen(
                         pinnedCount = pinnedNotesCount,
                         onClick = onOpenNotes
                     )
+                    TripStoriesEntryCard(
+                        storiesCount = tourStoriesCount,
+                        onClick = onOpenStories
+                    )
                 }
             }
             item {
@@ -873,17 +916,19 @@ fun ItineraryScreen(
             }
         }
 
-        ExtendedFloatingActionButton(
-            onClick = { showScheduleSheet = true },
-            icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
-            text = { Text("Add Stop") },
-            containerColor = MaterialTheme.colorScheme.secondary,
-            contentColor = MaterialTheme.colorScheme.onSecondary,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(18.dp)
-                .testTag("itinerary_add_stop_fab")
-        )
+        if (activeTrip != null) {
+            ExtendedFloatingActionButton(
+                onClick = { showScheduleSheet = true },
+                icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                text = { Text("Add Stop") },
+                containerColor = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(18.dp)
+                    .testTag("itinerary_add_stop_fab")
+            )
+        }
     }
 }
 
@@ -901,7 +946,7 @@ private fun SmartPackingEntryCard(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
             1.dp,
-            if (allPacked) PositiveEmerald.copy(alpha = 0.45f)
+            if (allPacked) positiveContentColor().copy(alpha = 0.45f)
             else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
         ),
         modifier = Modifier
@@ -920,7 +965,7 @@ private fun SmartPackingEntryCard(
                     .size(42.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(
-                        if (allPacked) PositiveEmeraldContainer
+                        if (allPacked) positiveContainerColor()
                         else MaterialTheme.colorScheme.secondaryContainer
                     ),
                 contentAlignment = Alignment.Center
@@ -928,7 +973,7 @@ private fun SmartPackingEntryCard(
                 Icon(
                     imageVector = Icons.Rounded.Luggage,
                     contentDescription = "Smart packing list",
-                    tint = if (allPacked) PositiveEmerald else MaterialTheme.colorScheme.secondary,
+                    tint = if (allPacked) positiveContentColor() else MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(22.dp)
                 )
             }
@@ -942,7 +987,7 @@ private fun SmartPackingEntryCard(
                 Text(
                     text = when {
                         totalCount == 0 -> "Templates & trip-aware offline checklist"
-                        allPacked -> "All $totalCount items packed for ${tripTitle ?: "your trip"}"
+                        allPacked -> "All $totalCount ${if (totalCount == 1) "item" else "items"} packed for ${tripTitle ?: "your trip"}"
                         else -> "$packedCount/$totalCount packed · Offline ready"
                     },
                     style = MaterialTheme.typography.bodySmall,
@@ -953,13 +998,13 @@ private fun SmartPackingEntryCard(
             }
             if (totalCount > 0) {
                 Surface(
-                    color = if (allPacked) PositiveEmeraldContainer else MaterialTheme.colorScheme.primaryContainer,
+                    color = if (allPacked) positiveContainerColor() else MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(8.dp)
                 ) {
                     Text(
                         text = "$packedCount/$totalCount",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (allPacked) PositiveEmerald else MaterialTheme.colorScheme.primary,
+                        color = if (allPacked) positiveContentColor() else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
@@ -1080,7 +1125,7 @@ private fun TravelNotesEntryCard(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.StickyNote2,
+                    imageVector = Icons.AutoMirrored.Rounded.StickyNote2,
                     contentDescription = "Quick notes and tips",
                     tint = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.size(22.dp)
@@ -1121,6 +1166,82 @@ private fun TravelNotesEntryCard(
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = "Open quick notes",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun TripStoriesEntryCard(
+    storiesCount: Int,
+    onClick: () -> Unit
+) {
+    Card(
+        onClick = onClick,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("open_trip_stories_button")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MovieCreation,
+                    contentDescription = "Trip stories and studio",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Trip Stories & Studio",
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (storiesCount == 0) {
+                        "Record a live tour to render collages & MP4 reels"
+                    } else {
+                        "$storiesCount recorded ${if (storiesCount == 1) "tour" else "tours"} · On-device PNG & MP4"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (storiesCount > 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        text = "$storiesCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = "Open trip stories",
                 tint = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
@@ -1195,7 +1316,7 @@ private fun TimelineStopCard(
                     Icon(
                         imageVector = when {
                             isFood -> Icons.Rounded.Restaurant
-                            isCustom -> Icons.Rounded.EventNote
+                            isCustom -> Icons.AutoMirrored.Rounded.EventNote
                             else -> Icons.Rounded.Place
                         },
                         contentDescription = item.category,
@@ -1388,7 +1509,7 @@ private fun TimelineStopCard(
                     Icon(
                         imageVector = if (item.isCompleted) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
                         contentDescription = if (item.isCompleted) "Mark incomplete" else "Mark visited",
-                        tint = if (item.isCompleted) PositiveEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = if (item.isCompleted) positiveContentColor() else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Box {

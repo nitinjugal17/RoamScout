@@ -17,13 +17,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.StarBorder
@@ -71,6 +75,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,8 +91,8 @@ import com.example.data.local.TripEntity
 import com.example.data.packing.PackingCatalog
 import com.example.data.packing.PackingTemplate
 import com.example.data.packing.SmartSuggestion
-import com.example.ui.theme.PositiveEmerald
-import com.example.ui.theme.PositiveEmeraldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -120,11 +125,12 @@ fun PackingListScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var filter by remember { mutableStateOf(PackingFilter.ALL) }
-    var search by remember { mutableStateOf("") }
-    var showAddSheet by remember { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(PackingFilter.ALL) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var editingItem by remember { mutableStateOf<PackingItemEntity?>(null) }
-    var showTemplateSheet by remember { mutableStateOf(false) }
+    var showTemplateSheet by rememberSaveable { mutableStateOf(false) }
+    var categoryPendingClear by rememberSaveable { mutableStateOf<String?>(null) }
     val collapsedCategories = remember { mutableStateMapOf<String, Boolean>() }
 
     val totalCount = items.size
@@ -171,6 +177,26 @@ fun PackingListScreen(
             onDismiss = {
                 showAddSheet = false
                 editingItem = null
+            }
+        )
+    }
+
+    categoryPendingClear?.let { cat ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { categoryPendingClear = null },
+            title = { Text("Clear \"$cat\"?") },
+            text = { Text("This removes every item in the $cat section from this packing list.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onClearCategory(cat)
+                        categoryPendingClear = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Clear") }
+            },
+            dismissButton = {
+                TextButton(onClick = { categoryPendingClear = null }) { Text("Cancel") }
             }
         )
     }
@@ -235,7 +261,11 @@ fun PackingListScreen(
                                         putExtra(Intent.EXTRA_SUBJECT, "Packing List")
                                         putExtra(Intent.EXTRA_TEXT, text)
                                     }
-                                    context.startActivity(Intent.createChooser(intent, "Share Packing List"))
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(intent, "Share Packing List"))
+                                    }.onFailure {
+                                        android.widget.Toast.makeText(context, "No app available to share checklist", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             },
                             modifier = Modifier.testTag("packing_share_button")
@@ -268,7 +298,7 @@ fun PackingListScreen(
                                 )
                             }
                             Surface(
-                                color = if (totalCount > 0 && packedCount == totalCount) PositiveEmeraldContainer else MaterialTheme.colorScheme.surface,
+                                color = if (totalCount > 0 && packedCount == totalCount) positiveContainerColor() else MaterialTheme.colorScheme.surface,
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Row(
@@ -279,7 +309,7 @@ fun PackingListScreen(
                                     Icon(
                                         Icons.Rounded.OfflinePin,
                                         contentDescription = null,
-                                        tint = if (totalCount > 0 && packedCount == totalCount) PositiveEmerald else MaterialTheme.colorScheme.primary,
+                                        tint = if (totalCount > 0 && packedCount == totalCount) positiveContentColor() else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(13.dp)
                                     )
                                     Text(
@@ -290,7 +320,7 @@ fun PackingListScreen(
                                             else -> "${totalCount - packedCount} left"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (totalCount > 0 && packedCount == totalCount) PositiveEmerald else MaterialTheme.colorScheme.onSurface
+                                        color = if (totalCount > 0 && packedCount == totalCount) positiveContentColor() else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -463,19 +493,19 @@ fun PackingListScreen(
                                     ) {
                                         Text(category, style = MaterialTheme.typography.titleMedium)
                                         Surface(
-                                            color = if (catPacked == catItems.size) PositiveEmeraldContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                            color = if (catPacked == catItems.size) positiveContainerColor() else MaterialTheme.colorScheme.surfaceContainer,
                                             shape = RoundedCornerShape(6.dp)
                                         ) {
                                             Text(
                                                 text = "$catPacked/${catItems.size}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (catPacked == catItems.size) PositiveEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                color = if (catPacked == catItems.size) positiveContentColor() else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
                                         }
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        IconButton(onClick = { onClearCategory(category) }) {
+                                        IconButton(onClick = { categoryPendingClear = category }) {
                                             Icon(
                                                 Icons.Rounded.Delete,
                                                 contentDescription = "Clear $category",
@@ -546,7 +576,7 @@ private fun PackingItemRow(
             Icon(
                 imageVector = if (item.isPacked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                 contentDescription = if (item.isPacked) "Packed" else "Unpacked",
-                tint = if (item.isPacked) PositiveEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                tint = if (item.isPacked) positiveContentColor() else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -576,11 +606,11 @@ private fun PackingItemRow(
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .size(28.dp)
-                    .clickable(onClick = onDecQty),
+                    .clickable(onClick = onDecQty)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Remove, contentDescription = "Decrease quantity", modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Remove, contentDescription = "Decrease quantity", modifier = Modifier.size(16.dp))
             }
             Text(
                 text = "x${item.quantity}",
@@ -590,11 +620,11 @@ private fun PackingItemRow(
             Box(
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
-                    .size(28.dp)
-                    .clickable(onClick = onIncQty),
+                    .clickable(onClick = onIncQty)
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Increase quantity", modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Add, contentDescription = "Increase quantity", modifier = Modifier.size(16.dp))
             }
         }
 
@@ -630,7 +660,11 @@ private fun AddEditPackingItemSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
+                .widthIn(max = 640.dp)
                 .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -734,7 +768,11 @@ private fun TemplatePickerSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
+                .widthIn(max = 640.dp)
                 .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)

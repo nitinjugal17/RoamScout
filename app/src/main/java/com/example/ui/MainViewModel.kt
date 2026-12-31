@@ -6,7 +6,9 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.RoamScoutApp
+import com.example.data.expense.BulkExpensePatch
 import com.example.data.expense.ExpenseCatalog
+import com.example.data.expense.ExpenseEmailDraft
 import com.example.data.local.CachedAreaEntity
 import com.example.data.local.CurrencyRateEntity
 import com.example.data.local.ExpenseEntity
@@ -17,12 +19,16 @@ import com.example.data.local.PlaceEntity
 import com.example.data.local.ReviewSnippetEntity
 import com.example.data.local.ScoutLogEntity
 import com.example.data.local.SummaryEntity
+import com.example.data.local.TollCheckpointEntity
+import com.example.data.local.TollCrossingEventEntity
 import com.example.data.local.TourMomentEntity
 import com.example.data.local.TourPointEntity
 import com.example.data.local.TourSessionEntity
 import com.example.data.local.TravelNoteEntity
 import com.example.data.local.TripEntity
+import com.example.data.local.TripMemberEntity
 import com.example.data.local.WeatherForecastEntity
+import com.example.data.toll.TollTrackingEngine
 import com.example.data.tour.TourModeEngine
 import com.example.data.tour.TourUiState
 import com.example.data.tour.UpcomingPitStop
@@ -52,8 +58,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -61,6 +69,7 @@ import java.util.Locale
 enum class ExploreFilter(val label: String) {
     ALL("All"),
     TOURIST("Sights"),
+    STAYS("Stays"),
     FOOD("Food"),
     PIT_STOPS("Pit Stops"),
     SAVED("Saved")
@@ -84,6 +93,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repo = (application as RoamScoutApp).repository
     private val tourEngine = TourModeEngine(application)
+    private val tollTracker = TollTrackingEngine()
+    private val tollEvalMutex = kotlinx.coroutines.sync.Mutex()
+    private val sessionCrossedTollCount = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var sessionTollTotalHome: Double = 0.0
 
     val preferences: StateFlow<AppPreferences> = repo.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
@@ -140,6 +154,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val activeTripMembers: StateFlow<List<TripMemberEntity>> = activeTrip
+        .flatMapLatest { trip ->
+            repo.observeTripMembers(trip?.id ?: 0L)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeTollCheckpoints: StateFlow<List<TollCheckpointEntity>> = activeTrip
+        .flatMapLatest { trip ->
+            repo.observeTollCheckpoints(trip?.id ?: 0L)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeTollCrossings: StateFlow<List<TollCrossingEventEntity>> = activeTrip
+        .flatMapLatest { trip ->
+            repo.observeTollCrossings(trip?.id ?: 0L)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isScanningTolls = MutableStateFlow(false)
+    val isScanningTolls: StateFlow<Boolean> = _isScanningTolls.asStateFlow()
+
+    private val _lastAutoTollCrossing = MutableStateFlow<TollCrossingEventEntity?>(null)
+    val lastAutoTollCrossing: StateFlow<TollCrossingEventEntity?> = _lastAutoTollCrossing.asStateFlow()
+
     val currencyRates: StateFlow<List<CurrencyRateEntity>> = repo.currencyRates
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ExpenseCatalog.defaultCurrencies)
 
@@ -185,6 +223,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             speedKmh = tour.currentSpeedKmh,
             enabledCategories = repo.enabledPitStopCategories(prefs),
             maxCount = 24
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val liveNearbyItems: StateFlow<List<UpcomingPitStop>> = combine(
+        allPlaces,
+        tourUiState,
+        preferences
+    ) { places, tour, prefs ->
+        val originLat = tour.currentLat ?: prefs.centerLat
+        val originLon = tour.currentLon ?: prefs.centerLon
+        TourModeEngine.computeLiveNearbyItems(
+            places = places,
+            originLat = originLat,
+            originLon = originLon,
+            speedKmh = tour.currentSpeedKmh,
+            enabledPitCategories = repo.enabledPitStopCategories(prefs),
+            maxRadiusKm = maxOf(prefs.radiusKm * 1.5, 5.0),
+            maxCount = 50
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val masterSuggestions: StateFlow<List<com.example.data.tour.MasterSuggestion>> = combine(
+        combine(allPlaces, activeTollCheckpoints, tourUiState) { p, t, u -> Triple(p, t, u) },
+        combine(preferences, weatherForecast, scheduledPlaceIds, currencyRates) { pr, w, sc, r ->
+            listOf(pr, w, sc, r)
+        }
+    ) { (places, tolls, tour), misc ->
+        @Suppress("UNCHECKED_CAST")
+        val prefs = misc[0] as AppPreferences
+        @Suppress("UNCHECKED_CAST")
+        val weather = misc[1] as List<WeatherForecastEntity>
+        @Suppress("UNCHECKED_CAST")
+        val scheduled = misc[2] as Set<String>
+        @Suppress("UNCHECKED_CAST")
+        val ratesList = misc[3] as List<CurrencyRateEntity>
+        val originLat = tour.currentLat ?: prefs.centerLat
+        val originLon = tour.currentLon ?: prefs.centerLon
+        val hourNow = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        com.example.data.tour.MasterSuggestionsEngine.buildSuggestions(
+            places = places,
+            tolls = tolls,
+            originLat = originLat,
+            originLon = originLon,
+            speedKmh = tour.currentSpeedKmh,
+            hourOfDay = hourNow,
+            prefs = prefs,
+            weatherToday = weather.firstOrNull(),
+            scheduledPlaceIds = scheduled,
+            rates = ExpenseCatalog.rateMap(ratesList),
+            maxRadiusKm = maxOf(prefs.radiusKm * 2.0, 6.0),
+            maxSuggestions = 7
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -282,19 +371,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val catOk = when (filter) {
                 ExploreFilter.ALL -> true
                 ExploreFilter.TOURIST -> p.category == "TOURIST"
+                ExploreFilter.STAYS -> p.category == "STAY"
                 ExploreFilter.FOOD -> p.category == "FOOD"
                 ExploreFilter.PIT_STOPS -> PlaceTypeVisuals.isPitStop(p.category)
                 ExploreFilter.SAVED -> p.isSaved
             }
-            val q = query.trim().lowercase(Locale.US)
+            val q = query.trim().lowercase(Locale.ROOT)
             val queryOk = q.isEmpty() ||
-                p.name.lowercase(Locale.US).contains(q) ||
-                p.cuisine.lowercase(Locale.US).contains(q) ||
-                p.subType.lowercase(Locale.US).contains(q) ||
-                p.dietaryTags.lowercase(Locale.US).contains(q)
+                p.name.lowercase(Locale.ROOT).contains(q) ||
+                p.cuisine.lowercase(Locale.ROOT).contains(q) ||
+                p.subType.lowercase(Locale.ROOT).contains(q) ||
+                p.dietaryTags.lowercase(Locale.ROOT).contains(q) ||
+                p.address.lowercase(Locale.ROOT).contains(q) ||
+                p.shortDescription.lowercase(Locale.ROOT).contains(q)
             val specOk = if (specs.isEmpty() || p.category == "TOURIST") true else {
-                val hay = "${p.name} ${p.cuisine} ${p.dietaryTags} ${p.shortDescription}".lowercase(Locale.US)
-                specs.any { hay.contains(it.lowercase(Locale.US)) }
+                val hay = "${p.name} ${p.cuisine} ${p.dietaryTags} ${p.shortDescription}".lowercase(Locale.ROOT)
+                specs.any { hay.contains(it.lowercase(Locale.ROOT)) }
             }
             catOk && queryOk && (filter == ExploreFilter.FOOD && specs.isNotEmpty()).let { strict ->
                 if (strict) specOk else true
@@ -332,6 +424,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshStorageStats()
         viewModelScope.launch {
+            repo.recoverOrphanedRecordingSessions()
             val prefs = repo.preferencesFlow.first()
             if (prefs.llmModelPath.isNotBlank()) {
                 repo.llmEngine.loadModelIfConfigured(prefs)
@@ -351,14 +444,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        // Automatically ensure 5-day weather is cached when online & location changes
+        // Update Tour Engine thresholds whenever only tour settings change
         viewModelScope.launch {
-            preferences.collect { p ->
-                tourEngine.updateSettings(p.tourAutoScanKm, p.tourBreakIntervalMin)
-                if (!networkStatus.value.effectiveOffline) {
-                    repo.refreshWeatherForecast(force = false)
+            preferences
+                .map { Triple(it.tourAutoScanKm, it.tourBreakIntervalMin, it.tollTriggerRadiusMeters to it.tollCooldownMinutes) }
+                .distinctUntilChanged()
+                .collect { (scanKm, breakMin, tollCfg) ->
+                    tourEngine.updateSettings(scanKm, breakMin)
+                    tollTracker.updateConfig(tollCfg.first, tollCfg.second)
                 }
-            }
+        }
+        // Automatically ensure 5-day weather is cached only when location or connectivity changes
+        viewModelScope.launch {
+            combine(
+                preferences.map { it.centerLat to it.centerLon }.distinctUntilChanged(),
+                networkStatus.map { it.effectiveOffline }.distinctUntilChanged()
+            ) { (lat, lon), offline -> Triple(lat, lon, offline) }
+                .collect { (lat, lon, offline) ->
+                    tourEngine.syncFallbackCenter(lat, lon)
+                    if (!offline) {
+                        repo.refreshWeatherForecast(force = false)
+                    }
+                }
         }
         setupTourCallbacks()
     }
@@ -386,16 +493,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val label = repo.reverseGeocodeLabel(lat, lon)
                 repo.prefsRepo.setCenter(lat, lon, label)
                 if (!networkStatus.value.effectiveOffline) {
-                    tourEngine.setScanningPitStops(true, "Scouting $label for sights, food & pit stops...")
+                    tourEngine.setScanningPitStops(true, "Updating nearby around $label…")
                     repo.discoverArea(deepScoutAfter = false)
                     repo.discoverPitStopsAround(lat, lon)
                     tourEngine.setScanningPitStops(false, "Live around $label")
                 }
             }
         }
+        tourEngine.onPeriodicRefreshNeeded = { lat, lon ->
+            viewModelScope.launch {
+                if (networkStatus.value.effectiveOffline || tourEngine.state.value.isScanningPitStops) return@launch
+                tourEngine.setScanningPitStops(true, "Refreshing nearby map pins…")
+                val prefs = preferences.value
+                repo.discoverPitStopsAround(lat, lon, maxOf(prefs.radiusKm, 5.0))
+                if (tourEngine.state.value.isRecording && prefs.tollAutoAddEnabled) {
+                    repo.discoverTollsAround(activeTrip.value?.id ?: 0L, lat, lon, maxOf(prefs.radiusKm * 3.0, 15.0))
+                }
+                tourEngine.setScanningPitStops(false, "Live · updated nearby")
+            }
+        }
         tourEngine.onBreakDueChanged = { due, mins ->
             if (due) {
                 _snackbarEvents.tryEmit("Break recommended! You've been traveling for $mins min — check upcoming pit stops.")
+            }
+        }
+        tourEngine.onLocationFix = { lat, lon, accuracy, timestampMs ->
+            viewModelScope.launch {
+                tollEvalMutex.lock()
+                try {
+                    val prefs = preferences.value
+                    val tripId = activeTrip.value?.id ?: 0L
+                    val checkpoints = repo.getCheckpointsForTracking(tripId)
+                    if (checkpoints.isEmpty()) return@launch
+                    tollTracker.seedLastCrossed(checkpoints)
+                    val alerts = tollTracker.evaluateLocation(lat, lon, accuracy, timestampMs, checkpoints)
+                    val rates = ExpenseCatalog.rateMap(currencyRates.value)
+                    alerts.forEach { alert ->
+                        val feeFmt = ExpenseCatalog.formatMoney(alert.estimatedFee, alert.currencyCode, rates)
+                        if (alert.isCrossing) {
+                            val sid = tourEngine.state.value.activeSessionId
+                            val (crossId, _) = repo.recordTollCrossing(
+                                tripId = tripId,
+                                tourSessionId = sid,
+                                checkpoint = alert.checkpoint,
+                                lat = lat,
+                                lon = lon,
+                                dayIndex = _selectedDayIndex.value,
+                                autoAddExpense = prefs.tollAutoAddEnabled,
+                                wasAutoDetected = true,
+                                timestampMs = timestampMs
+                            )
+                            val (count, totalHome) = if (sid != null) {
+                                repo.getActiveSessionTollTotal(tripId, sid, prefs.homeCurrencyCode)
+                            } else {
+                                sessionTollTotalHome += ExpenseCatalog.convert(alert.estimatedFee, alert.currencyCode, prefs.homeCurrencyCode, rates)
+                                sessionCrossedTollCount.incrementAndGet() to sessionTollTotalHome
+                            }
+                            sessionCrossedTollCount.set(count)
+                            sessionTollTotalHome = totalHome
+                            val totalFmt = ExpenseCatalog.formatMoney(totalHome, prefs.homeCurrencyCode, rates)
+                            tourEngine.updateTollOverlay(null, count, totalFmt)
+                            _lastAutoTollCrossing.value = repo.observeTollCrossings(tripId).first().firstOrNull { it.id == crossId }
+                            val msg = if (prefs.tollAutoAddEnabled) {
+                                "Toll crossed: ${alert.checkpoint.name} — auto-added $feeFmt"
+                            } else {
+                                "Toll crossed: ${alert.checkpoint.name} ($feeFmt logged)"
+                            }
+                            _snackbarEvents.tryEmit(msg)
+                        } else if (alert.isApproaching && prefs.tollNotifyOnApproach) {
+                            val distLabel = if (alert.distanceMeters >= 1000.0) {
+                                String.format(Locale.US, "%.1f km", alert.distanceMeters / 1000.0)
+                            } else "${alert.distanceMeters.toInt()} m"
+                            val approachTxt = "Approaching ${alert.checkpoint.name} ($distLabel) · ~$feeFmt"
+                            val totalFmt = ExpenseCatalog.formatMoney(sessionTollTotalHome, prefs.homeCurrencyCode, rates)
+                            tourEngine.updateTollOverlay(approachTxt, sessionCrossedTollCount.get(), totalFmt)
+                            _snackbarEvents.tryEmit(approachTxt)
+                        }
+                    }
+                } finally {
+                    tollEvalMutex.unlock()
+                }
             }
         }
     }
@@ -424,6 +601,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun observePlace(placeId: String): Flow<PlaceEntity?> = repo.observePlace(placeId)
     fun observeMenus(placeId: String): Flow<List<MenuItemEntity>> = repo.observeMenus(placeId)
     fun observeReviews(placeId: String): Flow<List<ReviewSnippetEntity>> = repo.observeReviews(placeId)
+    fun observeLogsForPlace(placeName: String): Flow<List<ScoutLogEntity>> = repo.observeLogsForPlace(placeName)
     fun observePlaceSummary(placeId: String): Flow<SummaryEntity?> = repo.observeSummary("place:$placeId")
 
     fun setFilter(filter: ExploreFilter) { _selectedFilter.value = filter }
@@ -445,6 +623,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repo.prefsRepo.setOnboardingDone(true)
             if (useLocation) {
                 repo.fetchAndApplyRecentLocation()
+                    .onSuccess { restartForegroundLivePreview() }
                     .onFailure { _snackbarEvents.tryEmit(it.message ?: "Using default area center") }
             }
             repo.discoverArea(deepScoutAfter = false)
@@ -457,6 +636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repo.fetchAndApplyRecentLocation()
                 .onSuccess { label ->
+                    restartForegroundLivePreview()
                     _snackbarEvents.tryEmit("Area set to $label")
                     repo.discoverArea(deepScoutAfter = false)
                 }
@@ -470,8 +650,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (intent == null) return
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_VIEW) return
+        val safeCopy = Intent(intent)
+        intent.action = null
+        intent.data = null
+        intent.removeExtra(Intent.EXTRA_TEXT)
         viewModelScope.launch {
-            val shared = GoogleMapsIntentHelper.extractLocationFromIntent(intent) ?: return@launch
+            val shared = GoogleMapsIntentHelper.extractLocationFromIntent(safeCopy) ?: return@launch
             repo.handleSharedGoogleMapsLocation(shared)
                 .onSuccess { label ->
                     _snackbarEvents.tryEmit("Loaded from Google Maps: $label")
@@ -504,6 +688,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val isRawCoords = label.isBlank() || label.trim().matches(Regex("-?\\d+(\\.\\d+)?,\\s*-?\\d+(\\.\\d+)?"))
             val resolvedLabel = if (isRawCoords) repo.reverseGeocodeLabel(lat, lon) else label.trim()
             repo.prefsRepo.setCenter(lat, lon, resolvedLabel)
+            tourEngine.syncFallbackCenter(lat, lon)
             _areaSuggestions.value = emptyList()
             _snackbarEvents.tryEmit("Area set to $resolvedLabel")
             if (autoScan) {
@@ -521,24 +706,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshConnectivity() {
+        repo.refreshConnectivity()
+    }
+
     fun scanArea(deepScout: Boolean = false) {
         viewModelScope.launch {
+            repo.refreshConnectivity()
             repo.discoverArea(deepScoutAfter = deepScout)
         }
     }
 
     fun runDeepScoutOnly() {
         viewModelScope.launch {
+            repo.refreshConnectivity()
             repo.runDeepScout()
         }
     }
 
     fun scoutSinglePlace(placeId: String) {
         viewModelScope.launch {
+            repo.refreshConnectivity()
             _snackbarEvents.tryEmit("Running Obscura sandbox check...")
             repo.scoutSinglePlace(placeId)
                 .onSuccess { _snackbarEvents.tryEmit(it) }
                 .onFailure { _snackbarEvents.tryEmit(it.message ?: "Scan failed") }
+        }
+    }
+
+    fun setPlaceWebsiteAndScout(placeId: String, rawUrl: String) {
+        viewModelScope.launch {
+            repo.refreshConnectivity()
+            _snackbarEvents.tryEmit("Saving website & running Obscura...")
+            repo.updatePlaceWebsiteAndScout(placeId, rawUrl)
+                .onSuccess { _snackbarEvents.tryEmit(it) }
+                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Could not save website") }
+        }
+    }
+
+    fun obscuraExtractionJs(): String = repo.obscuraRunner.buildExtractionJs()
+
+    fun ingestSandboxCapturedPage(placeId: String, url: String, rawJson: String) {
+        viewModelScope.launch {
+            repo.ingestSandboxCapturedPage(placeId, url, rawJson)
+                .onSuccess { _snackbarEvents.tryEmit(it) }
+                .onFailure { _snackbarEvents.tryEmit(it.message ?: "Could not extract details from page") }
         }
     }
 
@@ -843,7 +1055,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return repo.formatPackingChecklistText(activeTrip.value?.id ?: 0L)
     }
 
-    // --- Offline Trip Expense Tracker & Local Currency Rates ---
+    // --- Offline Trip Expense Tracker, Members, Bulk Edit, Email & Automated Tolls ---
     fun addOrUpdateExpense(
         title: String,
         category: String,
@@ -851,9 +1063,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currencyCode: String,
         dayIndex: Int,
         notes: String,
-        existingId: Long = 0L
+        existingId: Long = 0L,
+        paidByMemberId: Long? = null,
+        splitMode: String = "EQUAL",
+        splitMemberIds: String = "",
+        splitSharesJson: String = "",
+        tags: String = ""
     ) {
-        if (title.isBlank() || amount <= 0.0) return
+        if (title.isBlank()) {
+            _snackbarEvents.tryEmit("Enter a description for the expense")
+            return
+        }
+        if (!amount.isFinite() || amount <= 0.0) {
+            _snackbarEvents.tryEmit("Enter a valid positive amount")
+            return
+        }
         val tripId = activeTrip.value?.id ?: 0L
         viewModelScope.launch {
             repo.upsertExpense(
@@ -864,7 +1088,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currencyCode = currencyCode,
                 dayIndex = dayIndex,
                 notes = notes,
-                existingId = existingId
+                existingId = existingId,
+                paidByMemberId = paidByMemberId,
+                splitMode = splitMode,
+                splitMemberIds = splitMemberIds,
+                splitSharesJson = splitSharesJson,
+                tags = tags
             )
             val prefs = preferences.value
             val limit = prefs.dailySpendingLimit
@@ -904,6 +1133,217 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun bulkUpdateExpenses(ids: List<Long>, patch: BulkExpensePatch) {
+        if (ids.isEmpty()) return
+        val maxDays = (activeTrip.value?.dayCount ?: 30).coerceAtLeast(1)
+        viewModelScope.launch {
+            val count = repo.bulkUpdateExpenses(ids, patch, maxDays)
+            _snackbarEvents.tryEmit("Updated $count expense(s)")
+        }
+    }
+
+    fun bulkDeleteExpenses(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val count = repo.bulkDeleteExpenses(ids)
+            _snackbarEvents.tryEmit("Deleted $count expense(s)")
+        }
+    }
+
+    fun saveTripMember(
+        name: String,
+        email: String,
+        role: String,
+        colorHex: String,
+        defaultShareWeight: Double,
+        isSelf: Boolean,
+        notes: String = "",
+        existingId: Long = 0L
+    ) {
+        if (name.isBlank()) {
+            _snackbarEvents.tryEmit("Member name is required")
+            return
+        }
+        val cleanEmail = email.trim()
+        if (cleanEmail.isNotBlank() && !com.example.data.expense.ExpenseEmailComposer.isValidEmail(cleanEmail)) {
+            _snackbarEvents.tryEmit("Enter a valid email address or leave blank")
+            return
+        }
+        val tripId = activeTrip.value?.id ?: 0L
+        viewModelScope.launch {
+            repo.upsertTripMember(tripId, name, cleanEmail, role, colorHex, defaultShareWeight, isSelf, notes, existingId)
+            _snackbarEvents.tryEmit(if (existingId == 0L) "Added ${name.trim()}" else "Updated ${name.trim()}")
+        }
+    }
+
+    fun deleteTripMember(memberId: Long) {
+        viewModelScope.launch {
+            repo.deleteTripMember(memberId)
+            _snackbarEvents.tryEmit("Removed member & updated expense references")
+        }
+    }
+
+    suspend fun buildExpenseEmailDraft(
+        customIntro: String = "",
+        focusMemberId: Long? = null,
+        subsetIds: List<Long>? = null,
+        customRecipients: List<String> = emptyList()
+    ): ExpenseEmailDraft {
+        return repo.buildExpenseEmailDraft(
+            tripId = activeTrip.value?.id ?: 0L,
+            homeCurrency = preferences.value.homeCurrencyCode,
+            customIntro = customIntro,
+            focusMemberId = focusMemberId,
+            subsetIds = subsetIds,
+            customRecipients = customRecipients
+        )
+    }
+
+    fun dismissAutoTollBanner() {
+        _lastAutoTollCrossing.value = null
+    }
+
+    fun scanTollsNow() {
+        if (_isScanningTolls.value) return
+        viewModelScope.launch {
+            _isScanningTolls.value = true
+            try {
+                val prefs = repo.preferencesFlow.first()
+                val lat = tourUiState.value.currentLat ?: prefs.centerLat
+                val lon = tourUiState.value.currentLon ?: prefs.centerLon
+                val tripId = activeTrip.value?.id ?: 0L
+                repo.discoverTollsAround(tripId, lat, lon, maxOf(prefs.radiusKm * 3.0, 15.0))
+                    .onSuccess { count ->
+                        _snackbarEvents.tryEmit(if (count > 0) "Found $count toll/crossing checkpoint(s)" else "No tolled crossings found in this area")
+                    }
+                    .onFailure { err ->
+                        _snackbarEvents.tryEmit(err.message ?: "Toll scan failed")
+                    }
+            } finally {
+                _isScanningTolls.value = false
+            }
+        }
+    }
+
+    fun saveTollCheckpoint(
+        name: String,
+        tollType: String,
+        lat: Double,
+        lon: Double,
+        feeAmount: Double,
+        currencyCode: String,
+        vehicleClass: String,
+        triggerRadiusMeters: Float,
+        isAutoTrackEnabled: Boolean,
+        notes: String = "",
+        existingId: Long = 0L
+    ) {
+        if (name.isBlank() || !feeAmount.isFinite() || feeAmount < 0.0) {
+            _snackbarEvents.tryEmit("Enter a valid toll name and fee")
+            return
+        }
+        val tripId = activeTrip.value?.id ?: 0L
+        viewModelScope.launch {
+            repo.upsertTollCheckpoint(
+                tripId = tripId,
+                name = name,
+                tollType = tollType,
+                lat = lat,
+                lon = lon,
+                feeAmount = feeAmount,
+                currencyCode = currencyCode,
+                vehicleClass = vehicleClass,
+                triggerRadiusMeters = triggerRadiusMeters,
+                isAutoTrackEnabled = isAutoTrackEnabled,
+                isEstimated = false,
+                notes = notes,
+                existingId = existingId
+            )
+            _snackbarEvents.tryEmit(if (existingId == 0L) "Added toll checkpoint" else "Updated toll checkpoint")
+        }
+    }
+
+    fun toggleTollAutoTrack(checkpointId: Long, currentlyEnabled: Boolean) {
+        viewModelScope.launch {
+            repo.setTollCheckpointAutoTrack(checkpointId, !currentlyEnabled)
+        }
+    }
+
+    fun deleteTollCheckpoint(checkpointId: Long) {
+        viewModelScope.launch {
+            repo.deleteTollCheckpoint(checkpointId)
+            _snackbarEvents.tryEmit("Removed toll checkpoint")
+        }
+    }
+
+    fun logOrSimulateTollCrossing(checkpoint: TollCheckpointEntity, wasAutoDetected: Boolean = false) {
+        val tripId = activeTrip.value?.id ?: 0L
+        viewModelScope.launch {
+            val prefs = repo.preferencesFlow.first()
+            val sid = tourUiState.value.activeSessionId
+            val (crossId, _) = repo.recordTollCrossing(
+                tripId = tripId,
+                tourSessionId = sid,
+                checkpoint = checkpoint,
+                lat = checkpoint.lat,
+                lon = checkpoint.lon,
+                dayIndex = _selectedDayIndex.value,
+                autoAddExpense = true,
+                wasAutoDetected = wasAutoDetected
+            )
+            val rates = ExpenseCatalog.rateMap(currencyRates.value)
+            val homeAmt = ExpenseCatalog.convert(checkpoint.feeAmount, checkpoint.currencyCode, prefs.homeCurrencyCode, rates)
+            sessionTollTotalHome += homeAmt
+            val count = sessionCrossedTollCount.incrementAndGet()
+            tourEngine.updateTollOverlay(
+                null,
+                count,
+                ExpenseCatalog.formatMoney(sessionTollTotalHome, prefs.homeCurrencyCode, rates)
+            )
+            _lastAutoTollCrossing.value = repo.observeTollCrossings(tripId).first().firstOrNull { it.id == crossId }
+            val feeFmt = ExpenseCatalog.formatMoney(checkpoint.feeAmount, checkpoint.currencyCode, rates)
+            _snackbarEvents.tryEmit("Logged toll: ${checkpoint.name} ($feeFmt added to Tolls & Fees)")
+        }
+    }
+
+    fun undoTollCrossing(crossingId: Long) {
+        viewModelScope.launch {
+            tollEvalMutex.lock()
+            try {
+                val undone = repo.undoTollCrossing(crossingId)
+                if (_lastAutoTollCrossing.value?.id == crossingId) _lastAutoTollCrossing.value = null
+                if (undone != null) {
+                    val (cpId, sid, prevCrossedAtMs) = undone
+                    tollTracker.clearCrossing(cpId, prevCrossedAtMs)
+                    val prefs = repo.preferencesFlow.first()
+                    val tripId = activeTrip.value?.id ?: 0L
+                    val rates = ExpenseCatalog.rateMap(currencyRates.value)
+                    if (sid != null && sid == tourUiState.value.activeSessionId) {
+                        val (count, totalHome) = repo.getActiveSessionTollTotal(tripId, sid, prefs.homeCurrencyCode)
+                        sessionCrossedTollCount.set(count)
+                        sessionTollTotalHome = totalHome
+                        tourEngine.updateTollOverlay(
+                            null,
+                            count,
+                            if (count > 0) ExpenseCatalog.formatMoney(totalHome, prefs.homeCurrencyCode, rates) else ""
+                        )
+                    }
+                }
+                _snackbarEvents.tryEmit("Undid toll crossing & removed auto-added expense")
+            } finally {
+                tollEvalMutex.unlock()
+            }
+        }
+    }
+
+    fun updateTollCrossingFee(crossingId: Long, newFee: Double, currencyCode: String) {
+        if (!newFee.isFinite() || newFee < 0.0) return
+        viewModelScope.launch {
+            repo.updateTollCrossingFee(crossingId, newFee, currencyCode)
+            _snackbarEvents.tryEmit("Updated toll fee & synced expense")
+        }
+    }
+
     fun setDailySpendingLimit(limit: Double) {
         viewModelScope.launch {
             val clean = limit.coerceAtLeast(0.0)
@@ -926,9 +1366,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveCurrencyRate(code: String, name: String, symbol: String, unitsPerUsd: Double) {
+        val cleanCode = code.trim().uppercase(Locale.US)
+        if (cleanCode.length !in 2..5) {
+            _snackbarEvents.tryEmit("Currency code must be 2–5 letters")
+            return
+        }
+        if (!unitsPerUsd.isFinite() || unitsPerUsd <= 0.0) {
+            _snackbarEvents.tryEmit("Exchange rate must be greater than 0")
+            return
+        }
         viewModelScope.launch {
-            repo.saveCurrencyRate(code, name, symbol, unitsPerUsd)
-            _snackbarEvents.tryEmit("Saved offline rate for ${code.uppercase(Locale.US)}")
+            repo.saveCurrencyRate(cleanCode, name, symbol, unitsPerUsd)
+            _snackbarEvents.tryEmit("Saved offline rate for $cleanCode")
         }
     }
 
@@ -1020,7 +1469,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setMaxRetries(retries: Int) = viewModelScope.launch { repo.prefsRepo.setMaxRetries(retries) }
     fun setMaxConcurrentJobs(jobs: Int) = viewModelScope.launch { repo.prefsRepo.setMaxConcurrentJobs(jobs) }
     fun setRemoteObscuraEnabled(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setRemoteObscuraEnabled(enabled) }
-    fun setRemoteObscuraEndpoint(endpoint: String) = viewModelScope.launch { repo.prefsRepo.setRemoteObscuraEndpoint(endpoint) }
+    fun setRemoteObscuraEndpoint(endpoint: String) = viewModelScope.launch {
+        val trimmed = endpoint.trim()
+        if (trimmed.isNotBlank()) {
+            val err = com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(trimmed)
+            if (err != null) {
+                _snackbarEvents.tryEmit(err)
+                return@launch
+            }
+        }
+        repo.prefsRepo.setRemoteObscuraEndpoint(trimmed)
+    }
 
     fun probeRemoteObscura(endpoint: String) {
         viewModelScope.launch {
@@ -1073,6 +1532,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelLlmDownload() {
+        repo.llmEngine.cancelDownload()
+        _snackbarEvents.tryEmit("Cancelling model transfer...")
+    }
+
     fun removeLlmModel() {
         viewModelScope.launch {
             repo.removeActiveModel()
@@ -1081,27 +1545,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Tour Mode & Story Studio ---
+    @Volatile
+    private var isStartingTour = false
+    @Volatile
+    private var isForegroundLive = false
+    @Volatile
+    private var isTourScreenOpen = false
+
     fun observeTourSession(sessionId: Long): Flow<TourSessionEntity?> = repo.observeTourSession(sessionId)
     fun observeTourPoints(sessionId: Long): Flow<List<TourPointEntity>> = repo.observeTourPoints(sessionId)
     fun observeTourMoments(sessionId: Long): Flow<List<TourMomentEntity>> = repo.observeTourMoments(sessionId)
 
-    fun startTourMode(title: String = "") {
+    fun enterForegroundLiveMap() {
+        isForegroundLive = true
         viewModelScope.launch {
             val prefs = repo.preferencesFlow.first()
-            val sessionTitle = title.trim().ifBlank { "${prefs.centerLabel} Road Tour" }
-            val sessionId = repo.startTourSession(sessionTitle, prefs.centerLabel)
-            repo.prefsRepo.setTourModeEnabled(true)
-            tourEngine.startTour(
-                sessionId = sessionId,
-                title = sessionTitle,
-                initialLat = prefs.centerLat,
-                initialLon = prefs.centerLon,
-                autoScanKm = prefs.tourAutoScanKm,
-                breakIntervalMinutes = prefs.tourBreakIntervalMin
-            )
-            _snackbarEvents.tryEmit("Tour Mode active — recording & scouting pit stops")
+            tourEngine.startLivePreview(prefs.centerLat, prefs.centerLon)
+        }
+    }
+
+    fun exitForegroundLiveMap() {
+        isForegroundLive = false
+        if (!isTourScreenOpen && !tourUiState.value.isRecording) {
+            tourEngine.stopLivePreview()
+        }
+    }
+
+    fun restartForegroundLivePreview() {
+        if (!isForegroundLive && !isTourScreenOpen) return
+        tourEngine.stopLivePreview()
+        viewModelScope.launch {
+            val prefs = repo.preferencesFlow.first()
+            tourEngine.startLivePreview(prefs.centerLat, prefs.centerLon)
+        }
+    }
+
+    fun enterTourModeScreen() {
+        isTourScreenOpen = true
+        viewModelScope.launch {
+            val prefs = repo.preferencesFlow.first()
+            tourEngine.startLivePreview(prefs.centerLat, prefs.centerLon)
             if (!networkStatus.value.effectiveOffline) {
-                scanPitStopsNow()
+                val lat = tourUiState.value.currentLat ?: prefs.centerLat
+                val lon = tourUiState.value.currentLon ?: prefs.centerLon
+                if (liveNearbyItems.value.isEmpty() || upcomingPitStops.value.isEmpty()) {
+                    scanPitStopsNow()
+                } else {
+                    repo.discoverPitStopsAround(lat, lon, maxOf(prefs.radiusKm, 5.0))
+                }
+            }
+        }
+    }
+
+    fun exitTourModeScreen() {
+        isTourScreenOpen = false
+        if (!isForegroundLive && !tourUiState.value.isRecording) {
+            tourEngine.stopLivePreview()
+        }
+    }
+
+    fun startTourMode(title: String = "") {
+        if (tourUiState.value.isRecording || isStartingTour) return
+        isStartingTour = true
+        viewModelScope.launch {
+            try {
+                val prefs = repo.preferencesFlow.first()
+                val sessionTitle = title.trim().ifBlank { "${prefs.centerLabel} Road Tour" }
+                val sessionId = repo.startTourSession(sessionTitle, prefs.centerLabel)
+                repo.prefsRepo.setTourModeEnabled(true)
+                tollTracker.resetSessionState()
+                tollTracker.updateConfig(prefs.tollTriggerRadiusMeters, prefs.tollCooldownMinutes)
+                sessionCrossedTollCount.set(0)
+                sessionTollTotalHome = 0.0
+                tourEngine.startTour(
+                    sessionId = sessionId,
+                    title = sessionTitle,
+                    initialLat = prefs.centerLat,
+                    initialLon = prefs.centerLon,
+                    autoScanKm = prefs.tourAutoScanKm,
+                    breakIntervalMinutes = prefs.tourBreakIntervalMin
+                )
+                _snackbarEvents.tryEmit("Tour Mode active — recording & scouting pit stops")
+                if (!networkStatus.value.effectiveOffline) {
+                    scanPitStopsNow()
+                    scanTollsNow()
+                }
+            } finally {
+                isStartingTour = false
             }
         }
     }
@@ -1191,39 +1721,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _snackbarEvents.tryEmit("Saved script edits")
     }
 
-    fun generateTourCollage(sessionId: Long) = viewModelScope.launch {
-        _isRenderingStoryMedia.value = true
-        _storyRenderStatus.value = "Composing trip collage poster..."
-        _storyRenderProgress.value = 0.5f
-        repo.exportTripCollage(sessionId)
-            .onSuccess {
-                _storyRenderProgress.value = 1f
-                _storyRenderStatus.value = "Collage saved to Pictures/RoamScout"
-                _snackbarEvents.tryEmit("Trip collage PNG saved & ready to share")
+    fun generateTourCollage(sessionId: Long) {
+        if (_isRenderingStoryMedia.value) return
+        viewModelScope.launch {
+            _isRenderingStoryMedia.value = true
+            _storyRenderStatus.value = "Composing trip collage poster..."
+            _storyRenderProgress.value = 0.5f
+            try {
+                repo.exportTripCollage(sessionId)
+                    .onSuccess {
+                        _storyRenderProgress.value = 1f
+                        _storyRenderStatus.value = "Collage saved to Pictures/RoamScout"
+                        _snackbarEvents.tryEmit("Trip collage PNG saved & ready to share")
+                    }
+                    .onFailure {
+                        _storyRenderStatus.value = "Collage failed: ${it.message}"
+                        _snackbarEvents.tryEmit(it.message ?: "Collage export failed")
+                    }
+            } finally {
+                _isRenderingStoryMedia.value = false
             }
-            .onFailure {
-                _storyRenderStatus.value = "Collage failed: ${it.message}"
-                _snackbarEvents.tryEmit(it.message ?: "Collage export failed")
-            }
-        _isRenderingStoryMedia.value = false
+        }
     }
 
-    fun generateTourVideo(sessionId: Long) = viewModelScope.launch {
-        _isRenderingStoryMedia.value = true
-        _storyRenderProgress.value = 0.05f
-        _storyRenderStatus.value = "Starting local H.264 video encoder..."
-        repo.exportTripVideo(sessionId) { progress, status ->
-            _storyRenderProgress.value = progress
-            _storyRenderStatus.value = status
-        }.onSuccess {
-            _storyRenderProgress.value = 1f
-            _storyRenderStatus.value = "Video story saved to Movies/RoamScout"
-            _snackbarEvents.tryEmit("MP4 story video rendered on-device!")
-        }.onFailure {
-            _storyRenderStatus.value = "Video failed: ${it.message}"
-            _snackbarEvents.tryEmit(it.message ?: "Video export failed")
+    fun generateTourVideo(sessionId: Long) {
+        if (_isRenderingStoryMedia.value) return
+        viewModelScope.launch {
+            _isRenderingStoryMedia.value = true
+            _storyRenderProgress.value = 0.05f
+            _storyRenderStatus.value = "Starting local H.264 video encoder..."
+            try {
+                repo.exportTripVideo(sessionId) { progress, status ->
+                    _storyRenderProgress.value = progress
+                    _storyRenderStatus.value = status
+                }.onSuccess {
+                    _storyRenderProgress.value = 1f
+                    _storyRenderStatus.value = "Video story saved to Movies/RoamScout"
+                    _snackbarEvents.tryEmit("MP4 story video rendered on-device!")
+                }.onFailure {
+                    _storyRenderStatus.value = "Video failed: ${it.message}"
+                    _snackbarEvents.tryEmit(it.message ?: "Video export failed")
+                }
+            } finally {
+                _isRenderingStoryMedia.value = false
+            }
         }
-        _isRenderingStoryMedia.value = false
     }
 
     // --- Tour & Ollama Settings Setters ---
@@ -1238,7 +1780,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTourShowMedical(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowMedical(enabled) }
     fun setTourShowParking(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTourShowParking(enabled) }
     fun setOllamaConfig(endpoint: String, modelName: String) = viewModelScope.launch {
-        repo.prefsRepo.setOllamaConfig(endpoint, modelName)
+        val trimmed = endpoint.trim()
+        if (trimmed.isNotBlank()) {
+            val err = com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(trimmed)
+            if (err != null) {
+                _snackbarEvents.tryEmit(err)
+                return@launch
+            }
+        }
+        repo.prefsRepo.setOllamaConfig(trimmed, modelName)
         _snackbarEvents.tryEmit("Saved local Ollama narration settings")
     }
+    fun setTollAutoAddEnabled(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTollAutoAddEnabled(enabled) }
+    fun setTollVehicleClass(code: String) = viewModelScope.launch { repo.prefsRepo.setTollVehicleClass(code) }
+    fun setTollTriggerRadiusMeters(meters: Int) = viewModelScope.launch { repo.prefsRepo.setTollTriggerRadiusMeters(meters) }
+    fun setTollCooldownMinutes(min: Int) = viewModelScope.launch { repo.prefsRepo.setTollCooldownMinutes(min) }
+    fun setTollFallbackFeeUsd(amountUsd: Double) = viewModelScope.launch { repo.prefsRepo.setTollFallbackFeeUsd(amountUsd) }
+    fun setTollNotifyOnApproach(enabled: Boolean) = viewModelScope.launch { repo.prefsRepo.setTollNotifyOnApproach(enabled) }
 }

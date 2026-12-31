@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -83,6 +84,12 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.slateBannerContainerColor
+import com.example.ui.theme.slateBannerContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import kotlinx.coroutines.delay
 
 private enum class BannerMode {
@@ -111,7 +118,8 @@ fun NetworkConnectivityBanner(
     storedSummariesCount: Int,
     onToggleOfflineMode: () -> Unit,
     onOpenCacheDetails: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onRetryConnectivity: () -> Unit = {}
 ) {
     var wasEffectiveOffline by remember { mutableStateOf(networkStatus.effectiveOffline) }
     var showBackOnline by remember { mutableStateOf(false) }
@@ -157,22 +165,22 @@ fun NetworkConnectivityBanner(
                 subtitle = "$cachedAreasCount local maps · $storedSummariesCount summaries ready"
             }
             BannerMode.FORCED_OFFLINE -> {
-                bgColor = MaterialTheme.colorScheme.tertiary
-                contentColor = MaterialTheme.colorScheme.onTertiary
+                bgColor = slateBannerContainerColor()
+                contentColor = slateBannerContentColor()
                 icon = Icons.Rounded.CloudOff
                 headline = "Offline mode active"
                 subtitle = "$cachedAreasCount local maps · $storedSummariesCount summaries cached"
             }
             BannerMode.METERED -> {
-                bgColor = WarningGoldContainer
-                contentColor = WarningGold
+                bgColor = warningContainerColor()
+                contentColor = warningContentColor()
                 icon = Icons.Rounded.SignalCellularAlt
                 headline = "Metered ${networkStatus.transportType} connection"
                 subtitle = "Live maps may use mobile data"
             }
             BannerMode.BACK_ONLINE -> {
-                bgColor = PositiveEmeraldContainer
-                contentColor = PositiveEmerald
+                bgColor = positiveContainerColor()
+                contentColor = positiveContentColor()
                 icon = Icons.Rounded.Wifi
                 headline = "Back online"
                 subtitle = "${networkStatus.transportType} connected · Live scouting ready"
@@ -233,6 +241,18 @@ fun NetworkConnectivityBanner(
 
                 when (mode) {
                     BannerMode.NO_INTERNET -> {
+                        TextButton(
+                            onClick = onRetryConnectivity,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("network_banner_retry_button")
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = contentColor
+                            )
+                        }
                         TextButton(
                             onClick = onOpenCacheDetails,
                             modifier = Modifier
@@ -399,7 +419,11 @@ fun OfflineDataCacheCard(
                 CacheMetricPill(
                     icon = Icons.Rounded.Summarize,
                     value = "${summaries.size}",
-                    label = if (summaries.isEmpty()) "Summaries" else "${areaSummaryCount}A · ${placeSummaryCount}P",
+                    label = if (summaries.isEmpty()) "Summaries" else {
+                        val aLabel = if (areaSummaryCount == 1) "area" else "areas"
+                        val pLabel = if (placeSummaryCount == 1) "place" else "places"
+                        "$areaSummaryCount $aLabel · $placeSummaryCount $pLabel"
+                    },
                     modifier = Modifier.weight(1f)
                 )
                 CacheMetricPill(
@@ -518,7 +542,7 @@ fun OfflineCacheDetailSheet(
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = if (networkStatus.effectiveOffline) MaterialTheme.colorScheme.tertiary else PositiveEmeraldContainer
+                        color = if (networkStatus.effectiveOffline) slateBannerContainerColor() else positiveContainerColor()
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -528,13 +552,13 @@ fun OfflineCacheDetailSheet(
                             Icon(
                                 imageVector = if (networkStatus.effectiveOffline) Icons.Rounded.CloudOff else Icons.Rounded.CloudDone,
                                 contentDescription = null,
-                                tint = if (networkStatus.effectiveOffline) MaterialTheme.colorScheme.onTertiary else PositiveEmerald,
+                                tint = if (networkStatus.effectiveOffline) slateBannerContentColor() else positiveContentColor(),
                                 modifier = Modifier.size(14.dp)
                             )
                             Text(
                                 text = if (networkStatus.effectiveOffline) "Offline" else "Online",
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = if (networkStatus.effectiveOffline) MaterialTheme.colorScheme.onTertiary else PositiveEmerald
+                                color = if (networkStatus.effectiveOffline) slateBannerContentColor() else positiveContentColor()
                             )
                         }
                     }
@@ -721,8 +745,8 @@ fun OfflineCacheDetailSheet(
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                 )
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SummaryFilterTab.entries.forEach { tab ->
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(SummaryFilterTab.entries) { tab ->
                         FilterChip(
                             selected = summaryFilter == tab,
                             onClick = { summaryFilter = tab },
@@ -812,9 +836,9 @@ fun OfflineCacheDetailSheet(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${if (isLlm) "MediaPipe LLM" else "On-Device Digest"} · ${item.sourceCount} sources · ${Formatters.relativeTime(item.generatedAt)}",
+                                text = "${if (isLlm) "MediaPipe LLM" else "On-Device Digest"} · ${item.sourceCount} ${if (item.sourceCount == 1) "source" else "sources"} · ${Formatters.relativeTime(item.generatedAt)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.outline
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }

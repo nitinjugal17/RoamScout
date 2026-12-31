@@ -9,10 +9,11 @@ import java.util.TimeZone
 
 object Formatters {
     fun distance(km: Double, unit: DistanceUnit): String {
+        val safeKm = if (km.isFinite()) km.coerceAtLeast(0.0) else 0.0
         return when (unit) {
-            DistanceUnit.KM -> if (km < 1.0) "${(km * 1000).toInt()} m" else String.format(Locale.US, "%.1f km", km)
+            DistanceUnit.KM -> if (safeKm < 1.0) "${(safeKm * 1000).toInt()} m" else String.format(Locale.US, "%.1f km", safeKm)
             DistanceUnit.MI -> {
-                val miles = km * 0.621371
+                val miles = safeKm * 0.621371
                 if (miles < 0.2) "${(miles * 5280).toInt()} ft" else String.format(Locale.US, "%.1f mi", miles)
             }
         }
@@ -30,11 +31,12 @@ object Formatters {
     }
 
     fun bytes(b: Long): String {
+        val safe = b.coerceAtLeast(0L)
         return when {
-            b < 1024 -> "$b B"
-            b < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", b / 1024.0)
-            b < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", b / (1024.0 * 1024.0))
-            else -> String.format(Locale.US, "%.2f GB", b / (1024.0 * 1024.0 * 1024.0))
+            safe < 1024 -> "$safe B"
+            safe < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+            safe < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
         }
     }
 

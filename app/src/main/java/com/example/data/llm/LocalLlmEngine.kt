@@ -36,16 +36,27 @@ class LocalLlmEngine(private val context: Context) {
 
     private val modelDir = File(context.filesDir, "llm_models").apply { mkdirs() }
     private val inferenceMutex = Mutex()
+    private val transferMutex = Mutex()
     private var llmInstance: LlmInference? = null
     private var activeModelPath: String? = null
     private var activeBackend: LlmBackend? = null
     private var activeMaxTokens: Int = -1
-    private var downloadJob: Job? = null
+    @Volatile
+    private var downloadCall: okhttp3.Call? = null
+    @Volatile
+    private var importCancelled = false
+
+    fun cancelDownload() {
+        importCancelled = true
+        runCatching { downloadCall?.cancel() }
+        downloadCall = null
+    }
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
         .build()
 
     private val _status = MutableStateFlow(initialStatus())
@@ -191,7 +202,11 @@ class LocalLlmEngine(private val context: Context) {
     }
 
     suspend fun importModelFromUri(uri: Uri): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
-        runCatching {
+        if (!transferMutex.tryLock()) {
+            return@withContext Result.failure(IllegalStateException("Another model import or download is already in progress."))
+        }
+        try {
+            runCatching {
             val rawName = resolveDisplayName(uri) ?: "imported_model.task"
             val fileName = rawName
                 .substringAfterLast('/')
@@ -217,29 +232,54 @@ class LocalLlmEngine(private val context: Context) {
             check(destFinal.canonicalPath.startsWith(modelDir.canonicalPath)) {
                 "Invalid destination path."
             }
+            if (fileName.startsWith(".") || fileName.contains("..")) {
+                error("Invalid model file name.")
+            }
 
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(destTemp).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var copied = 0L
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        out.write(buf, 0, read)
-                        copied += read
-                        _status.update { s ->
-                            s.copy(
-                                downloadedBytes = copied,
-                                statusMessage = "Importing $fileName (${copied / (1024 * 1024)} MB)..."
-                            )
+            importCancelled = false
+            val freeBytes = StatFs(modelDir.absolutePath).availableBytes
+            val declaredSize = runCatching {
+                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+                } ?: -1L
+            }.getOrDefault(-1L)
+            if (declaredSize > 0 && freeBytes < declaredSize + (128L * 1024L * 1024L)) {
+                error("Not enough free storage (need ${(declaredSize / (1024 * 1024)) + 128} MB free).")
+            }
+
+            try {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(destTemp).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        var copied = 0L
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            if (!coroutineContext.isActive || importCancelled) {
+                                error("Import cancelled")
+                            }
+                            out.write(buf, 0, read)
+                            copied += read
+                            _status.update { s ->
+                                s.copy(
+                                    downloadedBytes = copied,
+                                    statusMessage = "Importing $fileName (${copied / (1024 * 1024)} MB)..."
+                                )
+                            }
                         }
+                        out.flush()
                     }
-                    out.flush()
-                }
-            } ?: error("Unable to open selected file stream.")
+                } ?: error("Unable to open selected file stream.")
 
-            if (destFinal.exists()) destFinal.delete()
-            if (!destTemp.renameTo(destFinal)) {
-                error("Could not finalize imported model file.")
+                if (destTemp.length() < 1024L) {
+                    error("Selected model file is empty or incomplete.")
+                }
+                if (destFinal.exists()) destFinal.delete()
+                if (!destTemp.renameTo(destFinal)) {
+                    error("Could not finalize imported model file.")
+                }
+            } catch (t: Throwable) {
+                runCatching { destTemp.delete() }
+                throw t
             }
 
             refreshDeviceMetrics()
@@ -254,6 +294,7 @@ class LocalLlmEngine(private val context: Context) {
             }
             destFinal.absolutePath to destFinal.name
         }.onFailure { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
             _status.update {
                 it.copy(
                     isDownloading = false,
@@ -262,13 +303,20 @@ class LocalLlmEngine(private val context: Context) {
                 )
             }
         }
+        } finally {
+            transferMutex.unlock()
+        }
     }
 
     suspend fun downloadModelFromUrl(
         url: String,
         onComplete: suspend (path: String, name: String) -> Unit
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
-        runCatching {
+        if (!transferMutex.tryLock()) {
+            return@withContext Result.failure(IllegalStateException("Another model import or download is already in progress."))
+        }
+        try {
+            runCatching {
             val trimmed = url.trim()
             if (!trimmed.startsWith("https://")) {
                 error("Only HTTPS URLs are allowed for model downloads.")
@@ -276,6 +324,12 @@ class LocalLlmEngine(private val context: Context) {
             val fileName = trimmed.substringAfterLast('/').substringBefore('?')
                 .ifBlank { "local_llm.task" }
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .trimStart('.')
+                .ifBlank { "local_llm.task" }
+            val lower = fileName.lowercase(Locale.US)
+            if (!lower.endsWith(".task") && !lower.endsWith(".bin") && !lower.endsWith(".litertlm")) {
+                error("URL must point to a .task, .litertlm, or .bin model file.")
+            }
 
             _status.update {
                 it.copy(
@@ -291,45 +345,63 @@ class LocalLlmEngine(private val context: Context) {
             val req = Request.Builder().url(trimmed).build()
             val tempFile = File(modelDir, "$fileName.part")
             val finalFile = File(modelDir, fileName)
-
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
-                val body = resp.body ?: error("Empty download response")
-                val total = body.contentLength()
-                val freeBytes = StatFs(modelDir.absolutePath).availableBytes
-                if (total > 0 && freeBytes < total + (128L * 1024L * 1024L)) {
-                    error("Not enough free storage (need ${(total / (1024 * 1024)) + 128} MB free).")
-                }
-
-                body.byteStream().use { input ->
-                    FileOutputStream(tempFile).use { out ->
-                        val buffer = ByteArray(64 * 1024)
-                        var read: Int
-                        var totalRead = 0L
-                        while (input.read(buffer).also { read = it } != -1) {
-                            if (!coroutineContext.isActive) {
-                                tempFile.delete()
-                                error("Download cancelled")
-                            }
-                            out.write(buffer, 0, read)
-                            totalRead += read
-                            val prog = if (total > 0) (totalRead.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                            _status.update { s ->
-                                s.copy(
-                                    downloadProgress = prog,
-                                    downloadedBytes = totalRead,
-                                    totalBytes = total,
-                                    statusMessage = "Downloading $fileName (${totalRead / (1024 * 1024)} MB)"
-                                )
-                            }
-                        }
-                        out.flush()
-                    }
-                }
+            check(finalFile.canonicalPath.startsWith(modelDir.canonicalPath)) {
+                "Invalid destination path."
             }
 
-            if (finalFile.exists()) finalFile.delete()
-            if (!tempFile.renameTo(finalFile)) error("Failed saving model file.")
+            val call = httpClient.newCall(req)
+            downloadCall = call
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                    if (!resp.request.url.isHttps) error("Blocked insecure redirect to non-HTTPS URL.")
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                    if (contentType.contains("text/html")) {
+                        error("URL returned an HTML webpage instead of a model binary.")
+                    }
+                    val body = resp.body ?: error("Empty download response")
+                    val total = body.contentLength()
+                    val freeBytes = StatFs(modelDir.absolutePath).availableBytes
+                    if (total > 0 && freeBytes < total + (128L * 1024L * 1024L)) {
+                        error("Not enough free storage (need ${(total / (1024 * 1024)) + 128} MB free).")
+                    }
+
+                    body.byteStream().use { input ->
+                        FileOutputStream(tempFile).use { out ->
+                            val buffer = ByteArray(64 * 1024)
+                            var read: Int
+                            var totalRead = 0L
+                            while (input.read(buffer).also { read = it } != -1) {
+                                if (!coroutineContext.isActive) {
+                                    error("Download cancelled")
+                                }
+                                out.write(buffer, 0, read)
+                                totalRead += read
+                                val prog = if (total > 0) (totalRead.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                _status.update { s ->
+                                    s.copy(
+                                        downloadProgress = prog,
+                                        downloadedBytes = totalRead,
+                                        totalBytes = total,
+                                        statusMessage = "Downloading $fileName (${totalRead / (1024 * 1024)} MB)"
+                                    )
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                }
+                if (tempFile.length() < 1024L) {
+                    error("Downloaded file is empty or incomplete.")
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tempFile.renameTo(finalFile)) error("Failed saving model file.")
+            } catch (t: Throwable) {
+                runCatching { tempFile.delete() }
+                throw t
+            } finally {
+                if (downloadCall === call) downloadCall = null
+            }
             refreshDeviceMetrics()
             _status.update {
                 it.copy(
@@ -343,6 +415,7 @@ class LocalLlmEngine(private val context: Context) {
             onComplete(finalFile.absolutePath, finalFile.name)
             finalFile.absolutePath to finalFile.name
         }.onFailure { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
             _status.update {
                 it.copy(
                     isDownloading = false,
@@ -351,12 +424,16 @@ class LocalLlmEngine(private val context: Context) {
                 )
             }
         }
+        } finally {
+            transferMutex.unlock()
+        }
     }
 
     fun deleteStoredModel(path: String): Boolean {
         return runCatching {
             val f = File(path)
-            if (f.exists() && f.canonicalPath.startsWith(modelDir.canonicalPath)) {
+            val rootPrefix = modelDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+            if (f.exists() && f.canonicalPath.startsWith(rootPrefix)) {
                 f.delete()
             } else false
         }.getOrDefault(false)
@@ -364,8 +441,12 @@ class LocalLlmEngine(private val context: Context) {
 
     private fun resolveDisplayName(uri: Uri): String? {
         return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
+            val cursor = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?: return@runCatching null
+            try {
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } finally {
+                cursor.close()
             }
         }.getOrNull()
     }
@@ -390,15 +471,19 @@ class LocalLlmEngine(private val context: Context) {
             specs.any { hay.contains(it.lowercase(Locale.US)) }
         }
 
-        // Try MediaPipe LLM if loaded
-        val llm = llmInstance
-        if (llm != null && _status.value.isLoaded) {
+        // Try MediaPipe LLM if loaded (read llmInstance & isLoaded INSIDE inferenceMutex to avoid use-after-close native crash)
+        if (_status.value.isLoaded) {
             val prompt = buildAreaPrompt(areaLabel, tourists.take(6), matchingFoods.take(6), menus.take(8), reviews.take(8), specs)
-            val generated = runCatching {
+            val generated = try {
                 inferenceMutex.withLock {
-                    llm.generateResponse(prompt)
+                    val llm = llmInstance
+                    if (llm != null && _status.value.isLoaded) llm.generateResponse(prompt) else null
                 }
-            }.getOrNull()
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
 
             if (!generated.isNullOrBlank()) {
                 return@withContext parseAreaLlmOutput(
@@ -418,7 +503,7 @@ class LocalLlmEngine(private val context: Context) {
             .take(3)
 
         val topPicks = buildList {
-            topTourists.forEach { add("Sight: ${it.name} (${it.subType}, ${formatDist(it.distanceKm)})") }
+            topTourists.forEach { add("Sight: ${it.name} (${it.subType}, ${formatDist(it.distanceKm, prefs.distanceUnit)})") }
             topFoods.forEach { p ->
                 val tag = p.cuisine.ifBlank { p.subType }
                 add("Food: ${p.name} ($tag${if (p.dietaryTags.isNotBlank()) " · ${p.dietaryTags.replace(",", ", ")}" else ""})")
@@ -426,8 +511,9 @@ class LocalLlmEngine(private val context: Context) {
         }
 
         val matchedMenus = if (specs.isEmpty()) menus.take(4) else menus.filter { m ->
-            val hay = "${m.name} ${m.dietaryTags}".lowercase(Locale.US)
-            specs.any { hay.contains(it.lowercase(Locale.US)) }
+            val hay = "${m.name} ${m.dietaryTags}".lowercase(Locale.ROOT)
+            specs.any { hay.contains(it.lowercase(Locale.ROOT)) } &&
+                prefs.avoidTags.none { avoid -> com.example.data.model.FoodSpecsCatalog.matchesAvoidTag(hay, avoid) }
         }.ifEmpty { menus }.take(4)
 
         val mustTry = matchedMenus.map { m ->
@@ -437,14 +523,24 @@ class LocalLlmEngine(private val context: Context) {
         val positiveSnippets = reviews.filter { it.sentiment >= 0.15f }.take(2).map { shortenSentence(it.text) }
         val cautionSnippets = reviews.filter { it.sentiment < 0f }.take(2).map { shortenSentence(it.text) }
 
-        val specSummary = when {
-            specs.isEmpty() -> "No dietary filter active — showing top tourist & dining spots across $areaLabel."
-            matchingFoods.isNotEmpty() -> "${matchingFoods.size} venue(s) match ${specs.joinToString(", ")}."
-            else -> "No exact tag matches for ${specs.joinToString(", ")} yet — tap Deep Scout to scan live menus."
+        val extraPrefNotes = buildList {
+            if (prefs.avoidTags.isNotEmpty()) add("Avoiding ${prefs.avoidTags.joinToString(", ")}")
+            if (prefs.preferredCuisines.isNotEmpty()) add("Cuisines: ${prefs.preferredCuisines.joinToString(", ")}")
+            if (prefs.spicePreference != "Any") add("Spice: ${prefs.spicePreference}")
+            if (prefs.pricePreference != "Any") add("Budget: ${prefs.pricePreference}")
+        }.joinToString(" · ")
+
+        val specSummary = buildString {
+            when {
+                specs.isEmpty() -> append("No dietary filter active — showing top tourist & dining spots across $areaLabel.")
+                matchingFoods.isNotEmpty() -> append("${matchingFoods.size} venue(s) match ${specs.joinToString(", ")}.")
+                else -> append("No exact tag matches for ${specs.joinToString(", ")} yet — tap Deep Scout to scan live menus.")
+            }
+            if (extraPrefNotes.isNotBlank()) append(" $extraPrefNotes.")
         }
 
         val overview = if (places.isEmpty()) {
-            "No cached sights or restaurants found within ${formatDist(prefs.radiusKm)} of $areaLabel yet. Tap Scan Area while online or increase your search radius."
+            "No cached sights or restaurants found within ${formatDist(prefs.radiusKm, prefs.distanceUnit)} of $areaLabel yet. Tap Scan Area while online or increase your search radius."
         } else buildString {
             append("Found ${tourists.size} tourist spots and ${foods.size} food venues around $areaLabel")
             if (reviews.isNotEmpty() || menus.isNotEmpty()) {
@@ -487,12 +583,18 @@ class LocalLlmEngine(private val context: Context) {
             if (prefs.customFoodKeyword.isNotBlank()) add(prefs.customFoodKeyword)
         }
 
-        val llm = llmInstance
-        if (llm != null && _status.value.isLoaded) {
+        if (_status.value.isLoaded) {
             val prompt = buildPlacePrompt(place, menus.take(12), reviews.take(8), specs)
-            val generated = runCatching {
-                inferenceMutex.withLock { llm.generateResponse(prompt) }
-            }.getOrNull()
+            val generated = try {
+                inferenceMutex.withLock {
+                    val llm = llmInstance
+                    if (llm != null && _status.value.isLoaded) llm.generateResponse(prompt) else null
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             if (!generated.isNullOrBlank()) {
                 return@withContext SummaryEntity(
                     scopeKey = "place:${place.id}",
@@ -502,7 +604,7 @@ class LocalLlmEngine(private val context: Context) {
                     pros = reviews.filter { it.sentiment > 0.1f }.take(2).joinToString("\n") { shortenSentence(it.text) },
                     cons = reviews.filter { it.sentiment < 0f }.take(2).joinToString("\n") { shortenSentence(it.text) },
                     mustTry = menus.take(4).joinToString("\n") { m -> if (m.priceText.isNotBlank()) "${m.name} (${m.priceText})" else m.name },
-                    foodSpecMatch = matchSummaryText(place, menus, specs),
+                    foodSpecMatch = matchSummaryText(place, menus, specs, prefs),
                     engineUsed = SummaryEngine.MEDIAPIPE_LLM.name,
                     sourceCount = reviews.size + menus.size
                 )
@@ -515,7 +617,7 @@ class LocalLlmEngine(private val context: Context) {
             .map { "${it.sourceName}: ${shortenSentence(it.text)}" }
             .ifEmpty {
                 buildList {
-                    add("${place.subType} located ${formatDist(place.distanceKm)} from your area center.")
+                    add("${place.subType} located ${formatDist(place.distanceKm, prefs.distanceUnit)} from your area center.")
                     if (place.openingHours.isNotBlank()) add("Published hours: ${place.openingHours}.")
                     if (place.website.isNotBlank()) add("Direct website available for menu & booking checks.")
                 }
@@ -525,7 +627,7 @@ class LocalLlmEngine(private val context: Context) {
             .take(2)
             .map { "${it.sourceName}: ${shortenSentence(it.text)}" }
             .ifEmpty {
-                if (reviews.isEmpty()) listOf("No web reviews cached yet — tap Run Obscura Check while online.")
+                if (reviews.isEmpty()) listOf("No web reviews cached yet — tap Refresh Menu & Reviews while online.")
                 else listOf("No major recurring complaints found across ${reviews.size} source(s).")
             }
 
@@ -548,17 +650,35 @@ class LocalLlmEngine(private val context: Context) {
             pros = pros.joinToString("\n"),
             cons = cons.joinToString("\n"),
             mustTry = mustTry.joinToString("\n"),
-            foodSpecMatch = matchSummaryText(place, menus, specs),
+            foodSpecMatch = matchSummaryText(place, menus, specs, prefs),
             engineUsed = SummaryEngine.EXTRACTIVE_LOCAL.name,
             sourceCount = reviews.size + menus.size
         )
     }
 
-    private fun matchSummaryText(place: PlaceEntity, menus: List<MenuItemEntity>, specs: Set<String>): String {
-        if (specs.isEmpty()) return ""
-        val hay = "${place.name} ${place.cuisine} ${place.dietaryTags} ${menus.joinToString(" ") { "${it.name} ${it.dietaryTags}" }}".lowercase(Locale.US)
-        val matched = specs.filter { hay.contains(it.lowercase(Locale.US)) }
-        return if (matched.isNotEmpty()) "Matches: ${matched.joinToString(", ")}" else "No confirmed match for ${specs.joinToString(", ")}"
+    private fun matchSummaryText(
+        place: PlaceEntity,
+        menus: List<MenuItemEntity>,
+        specs: Set<String>,
+        prefs: AppPreferences
+    ): String {
+        val hay = "${place.name} ${place.cuisine} ${place.dietaryTags} ${menus.joinToString(" ") { "${it.name} ${it.description} ${it.dietaryTags}" }}".lowercase(Locale.ROOT)
+        val parts = mutableListOf<String>()
+        if (specs.isNotEmpty()) {
+            val matched = specs.filter { hay.contains(it.lowercase(Locale.ROOT)) }
+            parts.add(if (matched.isNotEmpty()) "Matches: ${matched.joinToString(", ")}" else "No confirmed match for ${specs.joinToString(", ")}")
+        }
+        if (prefs.avoidTags.isNotEmpty() && menus.isNotEmpty()) {
+            val flaggedCount = menus.count { m ->
+                val mh = "${m.name} ${m.description} ${m.dietaryTags}"
+                prefs.avoidTags.any { com.example.data.model.FoodSpecsCatalog.matchesAvoidTag(mh, it) }
+            }
+            if (flaggedCount > 0) parts.add("$flaggedCount dish(es) flagged for ${prefs.avoidTags.joinToString(", ")}")
+        }
+        if (prefs.spicePreference != "Any" && hay.contains(prefs.spicePreference.lowercase(Locale.ROOT))) {
+            parts.add("Spice note: ${prefs.spicePreference}")
+        }
+        return parts.joinToString(" · ")
     }
 
     private fun buildAreaPrompt(
@@ -624,9 +744,7 @@ class LocalLlmEngine(private val context: Context) {
         targetLangName: String
     ): String? = withContext(Dispatchers.Default) {
         val clean = text.trim()
-        if (clean.isEmpty()) return@withContext clean
-        val llm = llmInstance
-        if (llm == null || !_status.value.isLoaded) return@withContext null
+        if (clean.isEmpty() || !_status.value.isLoaded) return@withContext if (clean.isEmpty()) clean else null
         val prompt = """
             Translate the following $sourceLangName text into natural $targetLangName.
             Preserve prices, numbers, and proper venue names accurately.
@@ -634,20 +752,34 @@ class LocalLlmEngine(private val context: Context) {
 
             $clean
         """.trimIndent()
-        val raw = runCatching {
-            inferenceMutex.withLock { llm.generateResponse(prompt) }
-        }.getOrNull()?.trim()
+        val raw = try {
+            inferenceMutex.withLock {
+                val llm = llmInstance
+                if (llm != null && _status.value.isLoaded) llm.generateResponse(prompt) else null
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }?.trim()
         raw?.takeIf { it.isNotBlank() && it.length < clean.length * 4 + 80 }
     }
 
     suspend fun generateCustomText(prompt: String, maxChars: Int = 900): String? = withContext(Dispatchers.Default) {
-        val llm = llmInstance
-        if (llm == null || !_status.value.isLoaded) return@withContext null
-        val raw = runCatching {
-            inferenceMutex.withLock { llm.generateResponse(prompt) }
-        }.getOrNull()?.trim()
+        if (!_status.value.isLoaded) return@withContext null
+        val raw = try {
+            inferenceMutex.withLock {
+                val llm = llmInstance
+                if (llm != null && _status.value.isLoaded) llm.generateResponse(prompt) else null
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }?.trim()
         raw?.takeIf { it.isNotBlank() }?.take(maxChars)
     }
 
-    private fun formatDist(km: Double): String = String.format(Locale.US, "%.1f km", km)
+    private fun formatDist(km: Double, unit: com.example.data.model.DistanceUnit): String =
+        com.example.ui.Formatters.distance(km, unit)
 }

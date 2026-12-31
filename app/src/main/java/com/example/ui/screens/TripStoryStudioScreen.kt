@@ -5,7 +5,6 @@ import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,7 +30,9 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,7 +46,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,7 +71,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import coil.compose.rememberAsyncImagePainter
 import com.example.data.local.TourMomentEntity
 import com.example.data.local.TourPointEntity
 import com.example.data.local.TourSessionEntity
@@ -93,16 +96,40 @@ fun TripStoryStudioScreen(
     onSaveScript: (String) -> Unit,
     onExportCollage: () -> Unit,
     onExportVideo: () -> Unit,
-    onDeleteMoment: (Long) -> Unit
+    onDeleteMoment: (Long) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     BackHandler { onBack() }
 
     var scriptDraft by remember(session?.id) { mutableStateOf(session?.storyScript.orEmpty()) }
+    var scriptDirty by remember(session?.id) { mutableStateOf(false) }
+    var momentPendingDelete by remember { mutableStateOf<TourMomentEntity?>(null) }
+    var videoError by remember(session?.videoPath) { mutableStateOf<String?>(null) }
     LaunchedEffect(session?.storyScript) {
-        if (session != null && session.storyScript.isNotBlank() && scriptDraft != session.storyScript) {
+        if (session != null && !scriptDirty && session.storyScript.isNotBlank() && scriptDraft != session.storyScript) {
             scriptDraft = session.storyScript
         }
+    }
+
+    momentPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { momentPendingDelete = null },
+            title = { Text("Delete \"${target.placeName}\"?") },
+            text = { Text("This removes the recorded stop from this trip story.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteMoment(target.id)
+                        momentPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { momentPendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 
     val collageFile = remember(session?.collagePath) {
@@ -113,6 +140,7 @@ fun TripStoryStudioScreen(
     }
 
     Scaffold(
+        modifier = modifier,
         topBar = {
             TopAppBar(
                 title = {
@@ -127,7 +155,8 @@ fun TripStoryStudioScreen(
                     IconButton(onClick = onBack, modifier = Modifier.testTag("story_back_button")) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
             )
         }
     ) { innerPadding ->
@@ -228,7 +257,7 @@ fun TripStoryStudioScreen(
                                 enabled = !isRenderingMedia,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("export_collage_button")
                             ) {
                                 Icon(Icons.Rounded.Collections, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -240,7 +269,7 @@ fun TripStoryStudioScreen(
                                 enabled = !isRenderingMedia,
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("export_video_button")
                             ) {
                                 Icon(Icons.Rounded.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -257,11 +286,12 @@ fun TripStoryStudioScreen(
                                 if (collageFile != null) {
                                     OutlinedButton(
                                         onClick = {
-                                            LocalMediaExporter.shareFile(context, collageFile, "image/png", "Share Trip Collage")
+                                            val ok = LocalMediaExporter.shareFile(context, collageFile, "image/png", "Share Trip Collage")
+                                            if (!ok) android.widget.Toast.makeText(context, "No app available to share PNG", android.widget.Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(48.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("share_collage_button")
                                     ) {
                                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -272,11 +302,12 @@ fun TripStoryStudioScreen(
                                 if (videoFile != null) {
                                     OutlinedButton(
                                         onClick = {
-                                            LocalMediaExporter.shareFile(context, videoFile, "video/mp4", "Share Trip Story Video")
+                                            val ok = LocalMediaExporter.shareFile(context, videoFile, "video/mp4", "Share Trip Story Video")
+                                            if (!ok) android.widget.Toast.makeText(context, "No app available to share MP4", android.widget.Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(48.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("share_video_button")
                                     ) {
                                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -290,7 +321,31 @@ fun TripStoryStudioScreen(
                 }
             }
 
-            // 3. In-app MP4 Story Video Player Preview
+            // 3a. Generated Collage Poster Preview
+            if (collageFile != null) {
+                item {
+                    Card(shape = RoundedCornerShape(18.dp)) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Trip Collage Preview", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
+                            coil.compose.AsyncImage(
+                                model = collageFile,
+                                contentDescription = "Rendered trip collage poster",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(340.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF0E171C))
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3b. In-app MP4 Story Video Player Preview
             if (videoFile != null) {
                 item {
                     Card(shape = RoundedCornerShape(18.dp)) {
@@ -299,27 +354,50 @@ fun TripStoryStudioScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text("Story Video Preview", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold))
-                            AndroidView(
-                                factory = { ctx ->
-                                    VideoView(ctx).apply {
-                                        val controller = MediaController(ctx)
-                                        controller.setAnchorView(this)
-                                        setMediaController(controller)
-                                        setVideoURI(Uri.fromFile(videoFile))
-                                        setOnPreparedListener { mp ->
-                                            mp.isLooping = true
-                                            start()
+                            if (videoError != null) {
+                                Text(
+                                    text = videoError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            } else {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        VideoView(ctx).apply {
+                                            val controller = MediaController(ctx)
+                                            controller.setAnchorView(this)
+                                            setMediaController(controller)
+                                            tag = videoFile.absolutePath
+                                            setVideoURI(Uri.fromFile(videoFile))
+                                            setOnPreparedListener { mp ->
+                                                mp.isLooping = true
+                                                start()
+                                            }
+                                            setOnErrorListener { _, what, extra ->
+                                                videoError = "Could not play video preview ($what/$extra). You can still share the MP4."
+                                                true
+                                            }
                                         }
-                                    }
-                                },
-                                update = { vv ->
-                                    vv.setVideoURI(Uri.fromFile(videoFile))
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(210.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                            )
+                                    },
+                                    update = { vv ->
+                                        if (vv.tag != videoFile.absolutePath) {
+                                            vv.tag = videoFile.absolutePath
+                                            vv.setVideoURI(Uri.fromFile(videoFile))
+                                        }
+                                    },
+                                    onRelease = { vv ->
+                                        runCatching {
+                                            vv.stopPlayback()
+                                            vv.setOnPreparedListener(null)
+                                            vv.setOnErrorListener(null)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(210.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                            }
                         }
                     }
                 }
@@ -348,9 +426,12 @@ fun TripStoryStudioScreen(
                                 }
                             }
                             FilledTonalButton(
-                                onClick = onGenerateScript,
+                                onClick = {
+                                    scriptDirty = false
+                                    onGenerateScript()
+                                },
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("generate_story_script_button")
                             ) {
                                 Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -360,7 +441,10 @@ fun TripStoryStudioScreen(
                         }
                         OutlinedTextField(
                             value = scriptDraft,
-                            onValueChange = { scriptDraft = it },
+                            onValueChange = {
+                                scriptDraft = it
+                                scriptDirty = it != session.storyScript
+                            },
                             label = { Text("Video subtitle narration") },
                             minLines = 3,
                             maxLines = 6,
@@ -370,9 +454,12 @@ fun TripStoryStudioScreen(
                         )
                         if (scriptDraft != session.storyScript) {
                             OutlinedButton(
-                                onClick = { onSaveScript(scriptDraft) },
+                                onClick = {
+                                    scriptDirty = false
+                                    onSaveScript(scriptDraft)
+                                },
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("save_story_script_button")
                             ) {
                                 Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -414,14 +501,29 @@ fun TripStoryStudioScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             if (m.photoUri.isNotBlank()) {
-                                Image(
-                                    painter = rememberAsyncImagePainter(Uri.parse(m.photoUri)),
-                                    contentDescription = m.placeName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .size(64.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                )
+                                var photoFailed by remember(m.photoUri) { mutableStateOf(false) }
+                                if (photoFailed) {
+                                    val style = PlaceTypeVisuals.forPlace(m.category, m.subType)
+                                    Surface(
+                                        color = style.containerColor,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.size(64.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(style.icon, contentDescription = style.label, tint = style.color)
+                                        }
+                                    }
+                                } else {
+                                    coil.compose.AsyncImage(
+                                        model = Uri.parse(m.photoUri),
+                                        contentDescription = m.placeName,
+                                        contentScale = ContentScale.Crop,
+                                        onError = { photoFailed = true },
+                                        modifier = Modifier
+                                            .size(64.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                    )
+                                }
                             } else {
                                 val style = PlaceTypeVisuals.forPlace(m.category, m.subType)
                                 Surface(
@@ -446,7 +548,7 @@ fun TripStoryStudioScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { onDeleteMoment(m.id) },
+                                onClick = { momentPendingDelete = m },
                                 modifier = Modifier.testTag("delete_moment_${m.id}")
                             ) {
                                 Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete stop")
@@ -495,6 +597,41 @@ private fun RoutePolylinePreview(
     ) {
         if (coords.isEmpty()) {
             Text("No GPS trail points recorded", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else if (coords.size == 1) {
+            val m = moments.firstOrNull()
+            val style = if (m != null) PlaceTypeVisuals.forPlace(m.category, m.subType) else null
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(androidx.compose.foundation.shape.CircleShape)
+                        .background((style?.color ?: lineColor).copy(alpha = 0.22f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(Color.White),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(11.dp)
+                                .clip(androidx.compose.foundation.shape.CircleShape)
+                                .background(style?.color ?: lineColor)
+                        )
+                    }
+                }
+                Text(
+                    text = m?.placeName?.let { "$it · 1 stop logged" } ?: "1 GPS point logged",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         } else {
             Canvas(modifier = Modifier.fillMaxSize().padding(18.dp)) {
                 val minLat = coords.minOf { it.first }

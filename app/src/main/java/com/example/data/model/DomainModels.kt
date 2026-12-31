@@ -24,7 +24,8 @@ enum class LogStage(val label: String) {
     LLM("Local LLM"),
     CACHE("Cache"),
     TOUR("Tour Mode"),
-    STORY("Trip Story")
+    STORY("Trip Story"),
+    TOLL("Toll Tracker")
 }
 
 enum class LogStatus {
@@ -113,15 +114,27 @@ object FoodSpecsCatalog {
     )
 
     fun avoidKeywordsFor(tag: String): List<String> = when (tag) {
-        "No Nuts" -> listOf("peanut", "almond", "cashew", "walnut", "pistachio", "hazelnut", "pecan", "nut ", "nuts")
-        "No Dairy" -> listOf("cheese", "butter", "cream", "milk", "yogurt", "paneer", "parmesan", "mozzarella", "dairy")
-        "No Gluten" -> listOf("wheat", "bread", "pasta", "noodle", "flour", "barley", "croissant", "pizza", "burger")
+        "No Nuts" -> listOf("peanut", "peanuts", "almond", "almonds", "cashew", "cashews", "walnut", "walnuts", "pistachio", "hazelnut", "pecan", "macadamia", "nut", "nuts")
+        "No Dairy" -> listOf("cheese", "butter", "cream", "milk", "yogurt", "paneer", "parmesan", "mozzarella", "dairy", "ghee")
+        "No Gluten" -> listOf("wheat", "bread", "pasta", "noodle", "noodles", "flour", "barley", "croissant", "pizza", "burger", "gluten")
         "No Pork" -> listOf("pork", "bacon", "ham", "prosciutto", "pepperoni", "sausage", "lard", "pancetta", "chorizo")
         "No Beef" -> listOf("beef", "steak", "brisket", "veal", "wagyu", "sirloin", "ribeye")
-        "No Shellfish" -> listOf("shrimp", "prawn", "crab", "lobster", "oyster", "mussel", "clam", "scallop", "squid")
-        "No Eggs" -> listOf("egg", "omelet", "omelette", "frittata", "mayo", "mayonnaise", "meringue")
-        "No Alcohol" -> listOf("wine", "beer", "vodka", "rum", "whiskey", "bourbon", "sake", "brandy", "cocktail", "prosecco")
-        else -> listOf(tag.lowercase().removePrefix("no ").trim())
+        "No Shellfish" -> listOf("shrimp", "prawn", "prawns", "crab", "lobster", "oyster", "oysters", "mussel", "mussels", "clam", "clams", "scallop", "scallops", "squid", "calamari")
+        "No Eggs" -> listOf("egg", "eggs", "omelet", "omelette", "frittata", "mayo", "mayonnaise", "meringue")
+        "No Alcohol" -> listOf("wine", "beer", "vodka", "rum", "whiskey", "bourbon", "sake", "brandy", "cocktail", "prosecco", "gin", "tequila")
+        else -> listOf(tag.lowercase(java.util.Locale.ROOT).removePrefix("no ").trim())
+    }
+
+    /**
+     * Word-boundary allergen matching so "egg" does not flag "eggplant"/"veggie"
+     * and "nut" does not flag "donut"/"butternut"/"minute"/"coconut".
+     */
+    fun matchesAvoidTag(text: String, tag: String): Boolean {
+        val lower = text.lowercase(java.util.Locale.ROOT)
+        return avoidKeywordsFor(tag).any { kw ->
+            if (kw.isBlank()) false
+            else Regex("""\b${Regex.escape(kw.trim())}\b""").containsMatchIn(lower)
+        }
     }
 }
 
@@ -224,7 +237,14 @@ data class AppPreferences(
     val tourShowParking: Boolean = true,
     // Optional Local Ollama LLM for Trip Story Narration
     val ollamaEndpoint: String = "",
-    val ollamaModelName: String = "llama3.2:1b"
+    val ollamaModelName: String = "llama3.2:1b",
+    // Automated Route Toll Tracking & Cost Addition
+    val tollAutoAddEnabled: Boolean = true,
+    val tollVehicleClass: String = "CAR",
+    val tollTriggerRadiusMeters: Int = 180,
+    val tollCooldownMinutes: Int = 15,
+    val tollFallbackFeeUsd: Double = 3.50,
+    val tollNotifyOnApproach: Boolean = true
 )
 
 data class NetworkStatus(

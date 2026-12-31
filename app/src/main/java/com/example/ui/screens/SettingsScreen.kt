@@ -22,8 +22,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Delete
@@ -36,6 +40,7 @@ import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Toll
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -77,6 +82,7 @@ import com.example.data.model.StealthProfile
 import com.example.ui.Formatters
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -107,6 +113,7 @@ fun SettingsScreen(
     onImportModel: (Uri) -> Unit,
     onDownloadModel: (String) -> Unit,
     onReloadModel: () -> Unit,
+    onCancelModelDownload: () -> Unit = {},
     onRemoveModel: () -> Unit,
     onSetTileCacheQuotaMb: (Int) -> Unit,
     onDeleteCachedArea: (String) -> Unit,
@@ -126,6 +133,13 @@ fun SettingsScreen(
     onSetTourShowParking: (Boolean) -> Unit = {},
     onClearLiveDiscoveryOnly: () -> Unit = {},
     onSetOllamaConfig: (String, String) -> Unit = { _, _ -> },
+    onSetTollAutoAddEnabled: (Boolean) -> Unit = {},
+    onSetTollVehicleClass: (String) -> Unit = {},
+    onSetTollTriggerRadiusMeters: (Int) -> Unit = {},
+    onSetTollCooldownMinutes: (Int) -> Unit = {},
+    onSetTollFallbackFeeUsd: (Double) -> Unit = {},
+    onSetTollNotifyOnApproach: (Boolean) -> Unit = {},
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -135,6 +149,9 @@ fun SettingsScreen(
     var ollamaEndpoint by remember(prefs.ollamaEndpoint) { mutableStateOf(prefs.ollamaEndpoint) }
     var ollamaModel by remember(prefs.ollamaModelName) { mutableStateOf(prefs.ollamaModelName) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showClearLiveConfirm by remember { mutableStateOf(false) }
+    var showRemoveModelConfirm by remember { mutableStateOf(false) }
+    var areaPendingDelete by remember { mutableStateOf<CachedAreaEntity?>(null) }
 
     val modelPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -164,6 +181,68 @@ fun SettingsScreen(
         )
     }
 
+    if (showClearLiveConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearLiveConfirm = false },
+            title = { Text("Clear Live Discovery Data?") },
+            text = {
+                Text("Removes unsaved live discoveries now. Bookmarked places, itineraries, and recorded trip stories remain safe.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onClearLiveDiscoveryOnly()
+                        showClearLiveConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Clear Live Data") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearLiveConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showRemoveModelConfirm) {
+        AlertDialog(
+            onDismissRequest = { showRemoveModelConfirm = false },
+            title = { Text("Remove Local LLM Model?") },
+            text = { Text("Deletes the imported or downloaded model weights from this device. Fast extractive summaries will continue to work.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRemoveModel()
+                        showRemoveModelConfirm = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveModelConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    areaPendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { areaPendingDelete = null },
+            title = { Text("Delete \"${target.label}\"?") },
+            text = { Text("Removes cached places and metadata for this offline area. You can re-scan it anytime while online.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteCachedArea(target.areaKey)
+                        areaPendingDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { areaPendingDelete = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -172,13 +251,23 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Column {
-                Text("Settings & Model Hub", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "Manage local MediaPipe LLM, Obscura sandbox, offline caching & privacy",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (onBack != null) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("settings_back_button")) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Settings & Model Hub", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        "Manage local MediaPipe LLM, Obscura sandbox, offline caching & privacy",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -200,9 +289,10 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.padding(10.dp)) {
                             Text("Device RAM", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${modelStatus.deviceRamMb / 1024.0} GB".let {
-                                String.format(Locale.US, "%.1f GB", modelStatus.deviceRamMb / 1024.0)
-                            }, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                String.format(Locale.US, "%.1f GB", modelStatus.deviceRamMb / 1024.0),
+                                style = MaterialTheme.typography.titleSmall
+                            )
                         }
                     }
                     Surface(
@@ -238,23 +328,45 @@ fun SettingsScreen(
 
                 AnimatedVisibility(visible = modelStatus.isDownloading || modelStatus.isLoading) {
                     Column(modifier = Modifier.padding(top = 8.dp)) {
-                        LinearProgressIndicator(
-                            progress = { if (modelStatus.isDownloading && modelStatus.downloadProgress > 0f) modelStatus.downloadProgress else 0.5f },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (modelStatus.isDownloading && modelStatus.downloadProgress > 0f) {
+                            LinearProgressIndicator(
+                                progress = { modelStatus.downloadProgress.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                         Spacer(Modifier.height(4.dp))
-                        Text(modelStatus.statusMessage, style = MaterialTheme.typography.labelSmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                modelStatus.statusMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (modelStatus.isDownloading) {
+                                TextButton(onClick = onCancelModelDownload) {
+                                    Text("Cancel")
+                                }
+                            }
+                        }
                     }
                 }
 
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     Button(
                         onClick = { modelPicker.launch(arrayOf("*/*")) },
                         enabled = !modelStatus.isDownloading,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
                             .heightIn(min = 48.dp)
                             .testTag("import_llm_model_button")
                     ) {
@@ -270,31 +382,42 @@ fun SettingsScreen(
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "Reload model", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Reload")
                         }
                         OutlinedButton(
-                            onClick = onRemoveModel,
+                            onClick = { showRemoveModelConfirm = true },
                             shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Delete, contentDescription = "Remove model", modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Remove")
                         }
                     }
                 }
 
                 Spacer(Modifier.height(10.dp))
+                val trimmedModelUrl = modelUrl.trim()
+                val modelUrlInvalid = trimmedModelUrl.isNotEmpty() && !trimmedModelUrl.startsWith("https://", ignoreCase = true)
                 OutlinedTextField(
                     value = modelUrl,
                     onValueChange = { modelUrl = it },
                     label = { Text("Direct HTTPS model URL (.task / .litertlm)") },
                     placeholder = { Text("https://.../gemma-model.task") },
+                    isError = modelUrlInvalid,
+                    supportingText = if (modelUrlInvalid) {
+                        { Text("URL must begin with https://") }
+                    } else null,
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
-                    onClick = { onDownloadModel(modelUrl) },
-                    enabled = modelUrl.startsWith("https://") && !modelStatus.isDownloading,
+                    onClick = { onDownloadModel(trimmedModelUrl) },
+                    enabled = trimmedModelUrl.startsWith("https://", ignoreCase = true) && !modelStatus.isDownloading,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -325,7 +448,7 @@ fun SettingsScreen(
                     valueText = "${prefs.llmMaxTokens}",
                     value = prefs.llmMaxTokens.toFloat(),
                     range = 128f..1024f,
-                    onChange = { onSetLlmMaxTokens(it.toInt()) }
+                    onChange = { onSetLlmMaxTokens(it.roundToInt()) }
                 )
                 LabeledSlider(
                     label = "Temperature",
@@ -357,28 +480,28 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 SwitchRow("Block images, fonts & trackers", "Faster low-bandwidth scraping", prefs.blockImagesAndTrackers, onSetBlockImagesTrackers)
-                SwitchRow("Isolate cookies per run", "Clears WebView cookies/storage after each page", prefs.isolateCookiesPerRun, onSetIsolateCookies)
+                SwitchRow("Isolate cookies per run", "Blocks third-party cookies and clears cache/history per run", prefs.isolateCookiesPerRun, onSetIsolateCookies)
 
                 LabeledSlider(
                     label = "Per-site timeout",
                     valueText = "${prefs.perSiteTimeoutSec}s",
                     value = prefs.perSiteTimeoutSec.toFloat(),
                     range = 5f..45f,
-                    onChange = { onSetPerSiteTimeout(it.toInt()) }
+                    onChange = { onSetPerSiteTimeout(it.roundToInt()) }
                 )
                 LabeledSlider(
                     label = "Max retries per site",
                     valueText = "${prefs.maxRetries}",
                     value = prefs.maxRetries.toFloat(),
                     range = 0f..5f,
-                    onChange = { onSetMaxRetries(it.toInt()) }
+                    onChange = { onSetMaxRetries(it.roundToInt()) }
                 )
                 LabeledSlider(
-                    label = "Max concurrent jobs",
+                    label = "Max parallel HTTP jobs",
                     valueText = "${prefs.maxConcurrentJobs}",
                     value = prefs.maxConcurrentJobs.toFloat(),
                     range = 1f..6f,
-                    onChange = { onSetMaxConcurrent(it.toInt()) }
+                    onChange = { onSetMaxConcurrent(it.roundToInt()) }
                 )
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
@@ -389,15 +512,25 @@ fun SettingsScreen(
                     onSetRemoteObscuraEnabled
                 )
                 AnimatedVisibility(visible = prefs.remoteObscuraEnabled) {
+                    val remoteError = remember(remoteEndpoint) {
+                        if (remoteEndpoint.isBlank()) null
+                        else com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(remoteEndpoint)
+                    }
                     Column {
                         OutlinedTextField(
                             value = remoteEndpoint,
                             onValueChange = {
                                 remoteEndpoint = it
-                                onSetRemoteObscuraEndpoint(it)
+                                if (it.isBlank() || com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(it) == null) {
+                                    onSetRemoteObscuraEndpoint(it)
+                                }
                             },
                             label = { Text("Obscura Endpoint URL") },
-                            placeholder = { Text("http://192.168.1.50:3000") },
+                            placeholder = { Text("http://127.0.0.1:3000") },
+                            isError = remoteError != null,
+                            supportingText = {
+                                Text(remoteError ?: "Use HTTPS/WSS for remote hosts, or HTTP/WS for localhost/127.0.0.1.")
+                            },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth()
@@ -409,10 +542,15 @@ fun SettingsScreen(
                         ) {
                             OutlinedButton(
                                 onClick = { onProbeRemoteObscura(remoteEndpoint) },
+                                enabled = remoteEndpoint.isNotBlank() && remoteError == null,
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) { Text("Test Connection") }
                             if (!remoteProbeStatus.isNullOrBlank()) {
-                                Text(remoteProbeStatus, style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    remoteProbeStatus,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }
@@ -500,14 +638,14 @@ fun SettingsScreen(
             SettingsSectionCard(
                 icon = Icons.Rounded.Storage,
                 title = "Offline Cache & Storage",
-                subtitle = "Map tiles used: ${Formatters.bytes(tileCacheBytes)} / ${prefs.tileCacheQuotaMb} MB quota"
+                subtitle = "Places, menus, reviews & plans stored locally · Road tiles live in Google Maps app"
             ) {
                 LabeledSlider(
-                    label = "Tile cache quota",
+                    label = "Local cache quota",
                     valueText = "${prefs.tileCacheQuotaMb} MB",
                     value = prefs.tileCacheQuotaMb.toFloat(),
                     range = 50f..2000f,
-                    onChange = { onSetTileCacheQuotaMb(it.toInt()) }
+                    onChange = { onSetTileCacheQuotaMb(it.roundToInt()) }
                 )
 
                 if (cachedAreas.isNotEmpty()) {
@@ -529,16 +667,21 @@ fun SettingsScreen(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
                                     Icon(Icons.Rounded.OfflinePin, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                    Column {
-                                        Text(area.label, style = MaterialTheme.typography.titleSmall)
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            "${area.tileCount} tiles · ~${String.format(Locale.US, "%.1f", area.estimatedSizeMb)} MB · ${area.status}",
+                                            area.label,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${area.placeCount} ${if (area.placeCount == 1) "spot" else "spots"} · ~${String.format(Locale.US, "%.2f", area.estimatedSizeMb)} MB · ${area.status}",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
-                                IconButton(onClick = { onDeleteCachedArea(area.areaKey) }) {
+                                IconButton(onClick = { areaPendingDelete = area }) {
                                     Icon(Icons.Rounded.Delete, contentDescription = "Remove cached area")
                                 }
                             }
@@ -547,7 +690,11 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
                     OutlinedButton(
                         onClick = {
                             scope.launch {
@@ -557,12 +704,15 @@ fun SettingsScreen(
                                     putExtra(Intent.EXTRA_SUBJECT, "Roam Scout Itinerary (${prefs.centerLabel})")
                                     putExtra(Intent.EXTRA_TEXT, json)
                                 }
-                                context.startActivity(Intent.createChooser(sendIntent, "Export Trip JSON"))
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(sendIntent, "Export Trip JSON"))
+                                }.onFailure {
+                                    android.widget.Toast.makeText(context, "No app available to share JSON", android.widget.Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
                             .heightIn(min = 48.dp)
                             .testTag("export_itinerary_button")
                     ) {
@@ -576,7 +726,6 @@ fun SettingsScreen(
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         modifier = Modifier
-                            .weight(1f)
                             .heightIn(min = 48.dp)
                             .testTag("clear_cache_button")
                     ) {
@@ -607,7 +756,7 @@ fun SettingsScreen(
                     valueText = "${prefs.tourBreakIntervalMin} min",
                     value = prefs.tourBreakIntervalMin.toFloat(),
                     range = 20f..240f,
-                    onChange = { onSetTourBreakIntervalMin(it.toInt()) }
+                    onChange = { onSetTourBreakIntervalMin(it.roundToInt()) }
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
@@ -624,37 +773,37 @@ fun SettingsScreen(
                         selected = prefs.tourShowWashrooms,
                         onClick = { onSetTourShowWashrooms(!prefs.tourShowWashrooms) },
                         label = { Text("Washrooms") },
-                        modifier = Modifier.testTag("toggle_pit_washrooms")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_washrooms")
                     )
                     FilterChip(
                         selected = prefs.tourShowFuelEv,
                         onClick = { onSetTourShowFuelEv(!prefs.tourShowFuelEv) },
                         label = { Text("Fuel / EV") },
-                        modifier = Modifier.testTag("toggle_pit_fuel")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_fuel")
                     )
                     FilterChip(
                         selected = prefs.tourShowRestAreas,
                         onClick = { onSetTourShowRestAreas(!prefs.tourShowRestAreas) },
                         label = { Text("Rest Areas") },
-                        modifier = Modifier.testTag("toggle_pit_rest")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_rest")
                     )
                     FilterChip(
                         selected = prefs.tourShowShops,
                         onClick = { onSetTourShowShops(!prefs.tourShowShops) },
                         label = { Text("Break Shops") },
-                        modifier = Modifier.testTag("toggle_pit_shops")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_shops")
                     )
                     FilterChip(
                         selected = prefs.tourShowMedical,
                         onClick = { onSetTourShowMedical(!prefs.tourShowMedical) },
                         label = { Text("Medical") },
-                        modifier = Modifier.testTag("toggle_pit_medical")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_medical")
                     )
                     FilterChip(
                         selected = prefs.tourShowParking,
                         onClick = { onSetTourShowParking(!prefs.tourShowParking) },
                         label = { Text("Parking") },
-                        modifier = Modifier.testTag("toggle_pit_parking")
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_pit_parking")
                     )
                 }
             }
@@ -681,7 +830,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
-                    onClick = onClearLiveDiscoveryOnly,
+                    onClick = { showClearLiveConfirm = true },
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -695,6 +844,67 @@ fun SettingsScreen(
             }
         }
 
+        // Automated Route Tolls & Vehicle Class
+        item {
+            SettingsSectionCard(
+                icon = Icons.Rounded.Toll,
+                title = "Automated Route Tolls",
+                subtitle = "Detect booths, gantries, bridges & ferries during Tour Mode and auto-add fees to expenses"
+            ) {
+                SwitchRow(
+                    title = "Auto-add tolls when crossed",
+                    subtitle = "Creates a linked 'Tolls & Fees' expense with undo support",
+                    checked = prefs.tollAutoAddEnabled,
+                    onCheckedChange = onSetTollAutoAddEnabled
+                )
+                SwitchRow(
+                    title = "Approach warnings (2 km ahead)",
+                    subtitle = "Show an alert banner before reaching a tracked toll plaza",
+                    checked = prefs.tollNotifyOnApproach,
+                    onCheckedChange = onSetTollNotifyOnApproach
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("Vehicle Class (scales estimated tariffs)", style = MaterialTheme.typography.titleSmall)
+                Spacer(Modifier.height(6.dp))
+                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                androidx.compose.foundation.layout.FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    com.example.data.toll.VehicleClass.entries.forEach { vc ->
+                        FilterChip(
+                            selected = prefs.tollVehicleClass.equals(vc.name, ignoreCase = true),
+                            onClick = { onSetTollVehicleClass(vc.name) },
+                            label = { Text(vc.label) },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                LabeledSlider(
+                    label = "Crossing trigger radius",
+                    valueText = "${prefs.tollTriggerRadiusMeters} m",
+                    value = prefs.tollTriggerRadiusMeters.toFloat(),
+                    range = 80f..500f,
+                    onChange = { onSetTollTriggerRadiusMeters(it.roundToInt()) }
+                )
+                LabeledSlider(
+                    label = "Duplicate-guard cooldown",
+                    valueText = "${prefs.tollCooldownMinutes} min",
+                    value = prefs.tollCooldownMinutes.toFloat(),
+                    range = 5f..120f,
+                    onChange = { onSetTollCooldownMinutes(it.roundToInt()) }
+                )
+                LabeledSlider(
+                    label = "Fallback tariff (when OSM omits price)",
+                    valueText = String.format(Locale.US, "$%.2f USD eq.", prefs.tollFallbackFeeUsd),
+                    value = prefs.tollFallbackFeeUsd.toFloat(),
+                    range = 0.5f..25f,
+                    onChange = { onSetTollFallbackFeeUsd(((it * 4f).roundToInt() / 4.0)) }
+                )
+            }
+        }
+
         // Optional Local Ollama LLM for Trip Story Narration
         item {
             SettingsSectionCard(
@@ -702,11 +912,19 @@ fun SettingsScreen(
                 title = "Local Story LLM (Optional Ollama)",
                 subtitle = "Pairs with built-in MediaPipe/extractive narration and local MP4 rendering"
             ) {
+                val ollamaError = remember(ollamaEndpoint) {
+                    if (ollamaEndpoint.isBlank()) null
+                    else com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(ollamaEndpoint)
+                }
                 OutlinedTextField(
                     value = ollamaEndpoint,
                     onValueChange = { ollamaEndpoint = it },
-                    label = { Text("Ollama HTTP URL (optional)") },
-                    placeholder = { Text("http://192.168.1.50:11434") },
+                    label = { Text("Ollama URL (HTTPS or loopback http://127.0.0.1:11434)") },
+                    placeholder = { Text("http://127.0.0.1:11434") },
+                    isError = ollamaError != null,
+                    supportingText = {
+                        Text(ollamaError ?: "Plain HTTP is restricted to localhost/127.0.0.1 for security; use HTTPS for LAN/remote hosts.")
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -726,6 +944,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Button(
                     onClick = { onSetOllamaConfig(ollamaEndpoint, ollamaModel) },
+                    enabled = ollamaError == null,
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("save_ollama_config_button")
@@ -753,7 +972,7 @@ private fun SettingsSectionCard(
         Column(modifier = Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.titleMedium)
                     Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -774,7 +993,12 @@ private fun SwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -782,7 +1006,7 @@ private fun SwitchRow(
             Text(title, style = MaterialTheme.typography.bodyMedium)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -797,9 +1021,10 @@ private fun LabeledSlider(
     Column(modifier = Modifier.padding(top = 4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, style = MaterialTheme.typography.bodySmall)
+            Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f).padding(end = 8.dp), maxLines = 2)
             Text(valueText, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
         Slider(value = value, onValueChange = onChange, valueRange = range)

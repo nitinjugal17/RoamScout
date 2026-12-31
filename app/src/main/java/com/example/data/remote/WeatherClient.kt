@@ -27,6 +27,7 @@ class WeatherClient(
         }
 
         fun formatTemp(tempC: Double, useFahrenheit: Boolean): String {
+            if (!tempC.isFinite()) return "--°"
             val value = if (useFahrenheit) (tempC * 9.0 / 5.0) + 32.0 else tempC
             return "${value.roundToInt()}°"
         }
@@ -111,10 +112,10 @@ class WeatherClient(
                         val dateIso = times.optString(i).trim()
                         if (dateIso.isBlank()) continue
                         val code = codes?.optInt(i, 0) ?: 0
-                        val tMax = maxTemps?.optDouble(i, 20.0) ?: 20.0
-                        val tMin = minTemps?.optDouble(i, 12.0) ?: 12.0
+                        val tMax = maxTemps?.optDouble(i, Double.NaN)?.takeIf { it.isFinite() } ?: 20.0
+                        val tMin = minTemps?.optDouble(i, Double.NaN)?.takeIf { it.isFinite() } ?: 12.0
                         val precip = precips?.optInt(i, 0)?.coerceIn(0, 100) ?: 0
-                        val wind = winds?.optDouble(i, 0.0)?.coerceAtLeast(0.0) ?: 0.0
+                        val wind = winds?.optDouble(i, Double.NaN)?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                         add(
                             WeatherForecastEntity(
                                 areaKey = areaKey,

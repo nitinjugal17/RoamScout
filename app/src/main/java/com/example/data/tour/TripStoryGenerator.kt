@@ -47,11 +47,15 @@ class TripStoryGenerator(
             }
         }
 
-        // 2. Try user-configured local Ollama HTTP endpoint (e.g. http://192.168.1.x:11434)
+        // 2. Try user-configured local Ollama endpoint (HTTPS or loopback HTTP only)
         val endpoint = prefs.ollamaEndpoint.trim().trimEnd('/')
-        if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
+        if (endpoint.isNotBlank() && com.example.data.remote.ObscuraRunner.validateRemoteEndpoint(endpoint) == null) {
             val model = prefs.ollamaModelName.trim().ifBlank { "llama3.2:1b" }
-            val ollamaText = runCatching { callOllama(endpoint, model, prompt) }.getOrNull()
+            val ollamaText = runCatching { callOllama(endpoint, model, prompt) }
+                .onFailure { err ->
+                    android.util.Log.w("TripStoryGenerator", "Ollama call failed ($endpoint): ${err.message}")
+                }
+                .getOrNull()
             if (!ollamaText.isNullOrBlank()) {
                 return@withContext GeneratedStory(
                     script = ollamaText.trim().take(1200),
@@ -139,7 +143,8 @@ class TripStoryGenerator(
                     if (foodCount > 0) add("$foodCount dining stop${if (foodCount > 1) "s" else ""}")
                     if (pitCount > 0) add("$pitCount road-trip pit stop${if (pitCount > 1) "s" else ""}")
                 }.joinToString(", ")
-                append("Along the way, we captured ${moments.size} stops ($breakdown)")
+                val stopWord = if (moments.size == 1) "stop" else "stops"
+                append("Along the way, we captured ${moments.size} $stopWord ($breakdown)")
                 if (firstHighlight != null) append(", kicking off with $firstHighlight")
                 if (lastHighlight != null) append(" and wrapping up near $lastHighlight")
                 append(". ")

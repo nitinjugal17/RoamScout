@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import android.location.Location
 import com.example.data.local.PlaceEntity
+import com.example.data.model.AppLanguageCatalog
 import com.example.data.model.ExtractedReview
 import com.example.data.model.NominatimSuggestion
 import kotlinx.coroutines.Dispatchers
@@ -37,20 +38,40 @@ class OverpassNominatimClient(
             .build()
 
         fun distanceKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-            val result = FloatArray(1)
-            Location.distanceBetween(lat1, lon1, lat2, lon2, result)
-            return result[0] / 1000.0
+            if (!lat1.isFinite() || !lon1.isFinite() || !lat2.isFinite() || !lon2.isFinite()) return 0.0
+            val rLat1 = Math.toRadians(lat1)
+            val rLat2 = Math.toRadians(lat2)
+            val dLat = Math.toRadians(lat2 - lat1)
+            val dLon = Math.toRadians(lon2 - lon1)
+            val sinLat = kotlin.math.sin(dLat / 2.0)
+            val sinLon = kotlin.math.sin(dLon / 2.0)
+            val a = sinLat * sinLat + kotlin.math.cos(rLat1) * kotlin.math.cos(rLat2) * sinLon * sinLon
+            val c = 2.0 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt((1.0 - a).coerceAtLeast(0.0)))
+            val km = 6371.0088 * c
+            return if (km.isFinite()) km.coerceAtLeast(0.0) else 0.0
         }
 
         fun makeAreaKey(lat: Double, lon: Double, radiusKm: Double): String {
             return String.format(Locale.US, "%.2f_%.2f_%.1f", lat, lon, radiusKm)
+        }
+
+        internal fun isGenericPlaceNoun(name: String): Boolean {
+            val norm = MenuAndReviewEnricher.normalizePlaceName(name)
+            if (norm.length < 3) return true
+            return norm in setOf(
+                "canteen", "cafeteria", "food truck", "food court", "food shack", "restaurant",
+                "cafe", "bakery", "bar", "pub", "hotel", "hostel", "motel", "resort",
+                "park", "garden", "museum", "gallery", "hospital", "pharmacy", "clinic",
+                "parking", "toilet", "washroom", "restroom", "fuel", "gas station", "shop",
+                "store", "market", "supermarket", "bakery stop", "pizza", "burger", "tea", "coffee"
+            )
         }
     }
 
     suspend fun searchArea(query: String, langCode: String = "en"): Result<List<NominatimSuggestion>> = withContext(Dispatchers.IO) {
         runCatching {
             val encoded = URLEncoder.encode(query.trim(), "UTF-8")
-            val lang = langCode.ifBlank { "en" }
+            val lang = AppLanguageCatalog.resolveCode(langCode)
             val url = "https://nominatim.openstreetmap.org/search?q=$encoded&format=jsonv2&limit=6&addressdetails=1&accept-language=$lang"
             val request = Request.Builder()
                 .url(url)
@@ -71,12 +92,15 @@ class OverpassNominatimClient(
                         val short = obj.optString("name").ifBlank {
                             display.split(",").firstOrNull()?.trim().orEmpty()
                         }
+                        val latVal = obj.optDouble("lat", Double.NaN)
+                        val lonVal = obj.optDouble("lon", Double.NaN)
+                        if (!latVal.isFinite() || !lonVal.isFinite() || latVal !in -90.0..90.0 || lonVal !in -180.0..180.0) continue
                         add(
                             NominatimSuggestion(
                                 displayName = display,
                                 shortName = short,
-                                lat = obj.optDouble("lat", 0.0),
-                                lon = obj.optDouble("lon", 0.0),
+                                lat = latVal,
+                                lon = lonVal,
                                 type = obj.optString("type", "place")
                             )
                         )
@@ -88,7 +112,7 @@ class OverpassNominatimClient(
 
     suspend fun reverseGeocode(lat: Double, lon: Double, langCode: String = "en"): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val lang = langCode.ifBlank { "en" }
+            val lang = AppLanguageCatalog.resolveCode(langCode)
             val url = String.format(
                 Locale.US,
                 "https://nominatim.openstreetmap.org/reverse?lat=%.5f&lon=%.5f&format=jsonv2&zoom=13&accept-language=%s",
@@ -153,6 +177,10 @@ class OverpassNominatimClient(
                         throw IOException("Overpass mirror returned HTTP ${response.code}")
                     }
                     val raw = response.body?.string().orEmpty()
+                    val remark = runCatching { JSONObject(raw).optString("remark") }.getOrDefault("")
+                    if (remark.contains("timed out", ignoreCase = true) || remark.contains("runtime error", ignoreCase = true)) {
+                        throw IOException("Overpass mirror reported error: ${remark.take(90)}")
+                    }
                     val places = parseOverpassJson(
                         raw = raw,
                         centerLat = centerLat,
@@ -164,8 +192,12 @@ class OverpassNominatimClient(
                     if (places.isNotEmpty()) {
                         return@withContext Result.success(places to endpoint)
                     }
-                    // Mirror returned 0 results — continue trying remaining mirrors
-                    lastError = IOException("Empty Overpass response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                    // Only try next mirror once if current healthy mirror legitimately returned 0 results
+                    if (lastError == null) {
+                        lastError = IOException("Empty Overpass response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                    } else {
+                        return@withContext Result.success(emptyList<PlaceEntity>() to endpoint)
+                    }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
@@ -216,6 +248,10 @@ class OverpassNominatimClient(
                         throw IOException("Pit-stop Overpass mirror returned HTTP ${response.code}")
                     }
                     val raw = response.body?.string().orEmpty()
+                    val remark = runCatching { JSONObject(raw).optString("remark") }.getOrDefault("")
+                    if (remark.contains("timed out", ignoreCase = true) || remark.contains("runtime error", ignoreCase = true)) {
+                        throw IOException("Pit-stop Overpass mirror reported error: ${remark.take(90)}")
+                    }
                     val places = parsePitStopsJson(
                         raw = raw,
                         centerLat = centerLat,
@@ -225,7 +261,11 @@ class OverpassNominatimClient(
                     if (places.isNotEmpty()) {
                         return@withContext Result.success(places to endpoint)
                     }
-                    lastError = IOException("Empty pit-stop response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                    if (lastError == null) {
+                        lastError = IOException("Empty pit-stop response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                    } else {
+                        return@withContext Result.success(emptyList<PlaceEntity>() to endpoint)
+                    }
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
@@ -304,6 +344,7 @@ class OverpassNominatimClient(
                 el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lon")
                 else -> continue
             }
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
 
             val amenity = tags.optString("amenity")
             val highway = tags.optString("highway")
@@ -433,6 +474,186 @@ class OverpassNominatimClient(
     }
 
     /**
+     * Discovers toll booths, electronic toll gantries, and tolled bridges/tunnels/ferries
+     * around [centerLat], [centerLon] via Overpass, parsing OSM fee tags with fallback tariffs.
+     */
+    suspend fun discoverTollsAndCrossings(
+        centerLat: Double,
+        centerLon: Double,
+        radiusKm: Double,
+        areaKey: String,
+        tripId: Long,
+        fallbackCurrency: String,
+        vehicleClass: com.example.data.toll.VehicleClass,
+        fallbackFeeUsd: Double,
+        rates: Map<String, com.example.data.local.CurrencyRateEntity>,
+        triggerRadiusMeters: Float = 180f
+    ): Result<Pair<List<com.example.data.local.TollCheckpointEntity>, String>> = withContext(Dispatchers.IO) {
+        if (!centerLat.isFinite() || !centerLon.isFinite() || centerLat !in -90.0..90.0 || centerLon !in -180.0..180.0) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid center coordinates"))
+        }
+        val radiusMeters = (radiusKm * 1000.0).toInt().coerceIn(2000, 35000)
+        val query = String.format(
+            Locale.US,
+            """
+            [out:json][timeout:20];
+            (
+              node["barrier"="toll_booth"](around:%d,%f,%f);
+              node["highway"="toll_gantry"](around:%d,%f,%f);
+              way["toll"="yes"]["bridge"="yes"](around:%d,%f,%f);
+              way["toll"="yes"]["tunnel"="yes"](around:%d,%f,%f);
+              way["route"="ferry"]["toll"="yes"](around:%d,%f,%f);
+            );
+            out center tags 80;
+            """.trimIndent(),
+            radiusMeters, centerLat, centerLon,
+            radiusMeters, centerLat, centerLon,
+            radiusMeters, centerLat, centerLon,
+            radiusMeters, centerLat, centerLon,
+            radiusMeters, centerLat, centerLon
+        )
+
+        var lastError: Exception? = null
+        val client = httpClient.newBuilder()
+            .readTimeout(25L, TimeUnit.SECONDS)
+            .build()
+        for (endpoint in overpassMirrors) {
+            try {
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .header("User-Agent", USER_AGENT)
+                    .post("data=${URLEncoder.encode(query, "UTF-8")}".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
+                    .build()
+
+                client.newCall(req).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("Toll Overpass mirror returned HTTP ${response.code}")
+                    }
+                    val raw = response.body?.string().orEmpty()
+                    val remark = runCatching { JSONObject(raw).optString("remark") }.getOrDefault("")
+                    if (remark.contains("timed out", ignoreCase = true) || remark.contains("runtime error", ignoreCase = true)) {
+                        throw IOException("Toll Overpass mirror reported error: ${remark.take(90)}")
+                    }
+                    val parsed = parseTollsJson(
+                        raw = raw,
+                        areaKey = areaKey,
+                        tripId = tripId,
+                        fallbackCurrency = fallbackCurrency,
+                        vehicleClass = vehicleClass,
+                        fallbackFeeUsd = fallbackFeeUsd,
+                        rates = rates,
+                        triggerRadiusMeters = triggerRadiusMeters
+                    )
+                    if (parsed.isNotEmpty()) {
+                        return@withContext Result.success(parsed to endpoint)
+                    }
+                    if (lastError == null) {
+                        lastError = IOException("Empty toll response from ${endpoint.substringAfter("://").substringBefore('/')}")
+                    } else {
+                        return@withContext Result.success(emptyList<com.example.data.local.TollCheckpointEntity>() to endpoint)
+                    }
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (lastError?.message?.startsWith("Empty toll response") == true) {
+            Result.success(emptyList<com.example.data.local.TollCheckpointEntity>() to overpassMirrors.last())
+        } else {
+            Result.failure(lastError ?: IOException("All Overpass mirrors failed for tolls"))
+        }
+    }
+
+    private fun parseTollsJson(
+        raw: String,
+        areaKey: String,
+        tripId: Long,
+        fallbackCurrency: String,
+        vehicleClass: com.example.data.toll.VehicleClass,
+        fallbackFeeUsd: Double,
+        rates: Map<String, com.example.data.local.CurrencyRateEntity>,
+        triggerRadiusMeters: Float
+    ): List<com.example.data.local.TollCheckpointEntity> {
+        val root = JSONObject(raw)
+        val elements = root.optJSONArray("elements") ?: return emptyList()
+        val seen = mutableSetOf<String>()
+        val out = mutableListOf<com.example.data.local.TollCheckpointEntity>()
+
+        for (i in 0 until elements.length()) {
+            val el = elements.optJSONObject(i) ?: continue
+            val tagsObj = el.optJSONObject("tags") ?: continue
+            val lat = when {
+                el.has("lat") -> el.optDouble("lat")
+                el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lat")
+                else -> continue
+            }
+            val lon = when {
+                el.has("lon") -> el.optDouble("lon")
+                el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lon")
+                else -> continue
+            }
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
+            if (!lat.isFinite() || !lon.isFinite()) continue
+
+            val tagMap = mutableMapOf<String, String>()
+            tagsObj.keys().forEach { k -> tagMap[k] = tagsObj.optString(k) }
+
+            val tollType = when {
+                tagMap["barrier"] == "toll_booth" -> "BOOTH"
+                tagMap["highway"] == "toll_gantry" -> "GANTRY"
+                tagMap["route"] == "ferry" -> "FERRY"
+                tagMap["bridge"] == "yes" -> "BRIDGE"
+                tagMap["tunnel"] == "yes" -> "TUNNEL"
+                else -> "BOOTH"
+            }
+            val defaultLabel = when (tollType) {
+                "GANTRY" -> "Toll Gantry"
+                "FERRY" -> "Toll Ferry Crossing"
+                "BRIDGE" -> "Toll Bridge"
+                "TUNNEL" -> "Toll Tunnel"
+                else -> "Toll Plaza"
+            }
+            val rawName = tagMap["name"]?.trim().orEmpty()
+                .ifBlank { tagMap["operator"]?.trim()?.takeIf { it.isNotBlank() }?.let { "$it $defaultLabel" } ?: defaultLabel }
+            val dedupeKey = "${tollType}_${rawName.lowercase(Locale.ROOT)}_${String.format(Locale.US, "%.3f_%.3f", lat, lon)}"
+            if (!seen.add(dedupeKey)) continue
+
+            val fee = com.example.data.toll.TollTrackingEngine.parseOsmTollFee(
+                tags = tagMap,
+                fallbackCurrency = fallbackCurrency,
+                vehicleClass = vehicleClass,
+                fallbackUsdAmount = fallbackFeeUsd,
+                rates = rates,
+                lat = lat,
+                lon = lon,
+                tollType = tollType
+            )
+            val osmId = "${el.optString("type")}_${el.optLong("id")}"
+            out.add(
+                com.example.data.local.TollCheckpointEntity(
+                    tripId = tripId,
+                    osmId = osmId,
+                    name = rawName,
+                    tollType = tollType,
+                    lat = lat,
+                    lon = lon,
+                    triggerRadiusMeters = triggerRadiusMeters.coerceIn(80f, 500f),
+                    feeAmount = fee.amount,
+                    currencyCode = fee.currencyCode,
+                    vehicleClass = vehicleClass.name,
+                    isEstimated = fee.isEstimated,
+                    isAutoTrackEnabled = true,
+                    notes = fee.sourceNote,
+                    areaKey = areaKey
+                )
+            )
+        }
+        return out.take(60)
+    }
+
+    /**
      * Resilient fallback discovery using Wikipedia GeoSearch API so changing location anywhere
      * on Earth returns real nearby landmarks even if Overpass mirrors rate-limit or fail.
      */
@@ -445,7 +666,8 @@ class OverpassNominatimClient(
     ): Result<List<PlaceEntity>> = withContext(Dispatchers.IO) {
         runCatching {
             val radiusMeters = (radiusKm * 1000.0).toInt().coerceIn(500, 10000)
-            val safeLang = langCode.lowercase(Locale.US).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
+            val resolved = AppLanguageCatalog.resolveCode(langCode)
+            val safeLang = resolved.lowercase(Locale.ROOT).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
             val hosts = listOf(safeLang, "en").distinct()
             var lastErr: Exception? = null
 
@@ -501,7 +723,7 @@ class OverpassNominatimClient(
                                         website = "https://$hostLang.wikipedia.org/?curid=$pageId",
                                         wikipediaTitle = title,
                                         phone = "",
-                                        ratingSignal = 4.2f,
+                                        ratingSignal = 0f,
                                         reviewCount = 0,
                                         menuCount = 0,
                                         shortDescription = wikiDesc.ifBlank {
@@ -544,13 +766,13 @@ class OverpassNominatimClient(
             """
             [out:json][timeout:20];
             (
-              node["tourism"~"^(attraction|museum|viewpoint|gallery|artwork|theme_park)$"]["name"](around:%d,%f,%f);
-              way["tourism"~"^(attraction|museum|viewpoint|gallery|artwork|theme_park)$"]["name"](around:%d,%f,%f);
+              node["tourism"~"^(attraction|museum|viewpoint|gallery|artwork|theme_park|hotel|guest_house|hostel|motel|resort|apartment)$"]["name"](around:%d,%f,%f);
+              way["tourism"~"^(attraction|museum|viewpoint|gallery|artwork|theme_park|hotel|guest_house|hostel|motel|resort|apartment)$"]["name"](around:%d,%f,%f);
               node["historic"~"^(monument|memorial|castle|ruins|archaeological_site)$"]["name"](around:%d,%f,%f);
               way["leisure"~"^(park|garden|nature_reserve)$"]["name"](around:%d,%f,%f);
               %s
             );
-            out center tags 120;
+            out center tags 150;
             """.trimIndent(),
             radiusMeters, lat, lon,
             radiusMeters, lat, lon,
@@ -578,8 +800,6 @@ class OverpassNominatimClient(
             val tags = el.optJSONObject("tags") ?: continue
             val name = tags.optString("name").trim()
             if (name.length < 2) continue
-            val normalizedKey = name.lowercase(Locale.US)
-            if (!seenNames.add(normalizedKey)) continue
 
             val lat = when {
                 el.has("lat") -> el.optDouble("lat")
@@ -591,16 +811,28 @@ class OverpassNominatimClient(
                 el.optJSONObject("center") != null -> el.getJSONObject("center").optDouble("lon")
                 else -> continue
             }
+            if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) continue
+            if (!lat.isFinite() || !lon.isFinite()) continue
+            // Deduplicate identical OSM names within ~220m so distinct chain branches across town remain visible
+            val normalizedKey = "${name.lowercase(Locale.ROOT)}_${String.format(Locale.US, "%.3f_%.3f", lat, lon)}"
+            if (!seenNames.add(normalizedKey)) continue
 
             val amenity = tags.optString("amenity")
             val tourism = tags.optString("tourism")
             val historic = tags.optString("historic")
             val leisure = tags.optString("leisure")
 
+            val stayTypes = setOf("hotel", "guest_house", "hostel", "motel", "resort", "apartment")
             val isFood = amenity in setOf("restaurant", "cafe", "bakery", "fast_food", "food_court", "pub", "bar")
-            val category = if (isFood) "FOOD" else "TOURIST"
+            val isStay = !isFood && tourism in stayTypes
+            val category = when {
+                isFood -> "FOOD"
+                isStay -> "STAY"
+                else -> "TOURIST"
+            }
             val subType = when {
                 isFood -> amenity.replace('_', ' ').replaceFirstChar { it.uppercase() }
+                isStay -> tourism.replace('_', ' ').replaceFirstChar { it.uppercase() }
                 tourism.isNotBlank() -> tourism.replace('_', ' ').replaceFirstChar { it.uppercase() }
                 historic.isNotBlank() -> historic.replace('_', ' ').replaceFirstChar { it.uppercase() }
                 leisure.isNotBlank() -> leisure.replace('_', ' ').replaceFirstChar { it.uppercase() }
@@ -615,10 +847,24 @@ class OverpassNominatimClient(
                 .joinToString(", ") { it.replaceFirstChar { c -> c.uppercase() } }
 
             val dietary = buildList {
+                if (isStay) {
+                    tags.optString("stars").trim().takeIf { it.isNotBlank() }?.let { add("${it}★") }
+                    if (tags.optString("internet_access") in listOf("wlan", "yes", "wifi")) add("Free Wi-Fi")
+                    if (tags.optString("breakfast") == "yes") add("Breakfast")
+                    if (tags.optString("air_conditioning") == "yes") add("A/C")
+                    if (tags.optString("wheelchair") == "yes") add("Accessible")
+                    if (tags.optString("parking") in listOf("yes", "free")) add("Parking")
+                }
                 if (tags.optString("diet:vegetarian") in listOf("yes", "only")) add("Vegetarian")
                 if (tags.optString("diet:vegan") in listOf("yes", "only")) add("Vegan")
                 if (tags.optString("diet:halal") in listOf("yes", "only")) add("Halal")
                 if (tags.optString("diet:gluten_free") in listOf("yes", "only")) add("Gluten-Free")
+                if (tags.optString("takeaway") == "yes") add("Takeaway")
+                if (tags.optString("delivery") == "yes") add("Delivery")
+                if (tags.optString("outdoor_seating") == "yes") add("Outdoor Seating")
+                if (tags.optString("reservation") in listOf("yes", "required")) add("Reservations")
+                if (!isStay && tags.optString("internet_access") in listOf("wlan", "yes", "wifi")) add("Wi-Fi")
+                if (!isStay && tags.optString("wheelchair") == "yes") add("Accessible")
                 if (amenity == "cafe" || amenity == "bakery") add("Café & Bakery")
                 if (amenity == "fast_food") add("Street Food")
                 val hours = tags.optString("opening_hours").lowercase(Locale.US)
@@ -693,13 +939,13 @@ class OverpassNominatimClient(
             )
         }
 
-        // Keep closest + richest spots (up to 65 total for clean map & fast local caching)
+        // Keep closest + richest spots (up to 85 total across Sights, Food & Stays)
         return results
             .sortedWith(
                 compareByDescending<PlaceEntity> { it.website.isNotBlank() || it.wikipediaTitle.isNotBlank() }
                     .thenBy { it.distanceKm }
             )
-            .take(65)
+            .take(85)
     }
 
     private fun computeCompletenessSignal(
@@ -738,43 +984,65 @@ class OverpassNominatimClient(
     private fun normalizeUrl(url: String): String {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return ""
-        return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) trimmed
-        else "https://$trimmed"
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return trimmed
+        if (lower.contains("://") || lower.startsWith("javascript:") || lower.startsWith("data:") || lower.startsWith("file:") || lower.startsWith("mailto:") || lower.startsWith("tel:")) {
+            return ""
+        }
+        return if (trimmed.contains(".")) "https://$trimmed" else ""
     }
 
-    suspend fun fetchWikipediaSummary(titleOrQuery: String): Result<ExtractedReview> = withContext(Dispatchers.IO) {
+    suspend fun fetchWikipediaSummary(titleOrQuery: String, langCode: String = "en"): Result<ExtractedReview> = withContext(Dispatchers.IO) {
         runCatching {
-            val clean = URLEncoder.encode(titleOrQuery.replace(" ", "_"), "UTF-8")
-            val url = "https://en.wikipedia.org/api/rest_v1/page/summary/$clean"
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", USER_AGENT)
-                .header("Accept", "application/json")
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("Wikipedia HTTP ${resp.code}")
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                val extract = obj.optString("extract").trim()
-                val pageUrl = obj.optJSONObject("content_urls")
-                    ?.optJSONObject("mobile")
-                    ?.optString("page")
-                    ?.ifBlank { url } ?: url
-                val imgUrl = obj.optJSONObject("originalimage")?.optString("source")?.trim()
-                    ?.takeIf { it.startsWith("https://") }
-                    ?: obj.optJSONObject("thumbnail")?.optString("source")?.trim()
-                        ?.takeIf { it.startsWith("https://") }
-                    ?: ""
-                if (extract.isBlank()) throw IOException("Empty Wikipedia extract")
-                ExtractedReview(
-                    sourceName = "Wikipedia",
-                    sourceUrl = pageUrl,
-                    text = extract.take(700),
-                    rating = null,
-                    sentiment = 0.25f,
-                    sourceType = "WIKIPEDIA",
-                    imageUrl = imgUrl
-                )
+            val resolved = AppLanguageCatalog.resolveCode(langCode)
+            val safeLang = resolved.lowercase(Locale.ROOT).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
+            val hosts = listOf(safeLang, "en").distinct()
+            val clean = URLEncoder.encode(titleOrQuery.trim().replace(" ", "_"), "UTF-8")
+            var lastErr: Exception? = null
+            for (hostLang in hosts) {
+                try {
+                    val url = "https://$hostLang.wikipedia.org/api/rest_v1/page/summary/$clean"
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", USER_AGENT)
+                        .header("Accept", "application/json")
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IOException("Wikipedia HTTP ${resp.code}")
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        if (obj.optString("type").equals("disambiguation", ignoreCase = true)) {
+                            throw IOException("Disambiguation page skipped")
+                        }
+                        val extract = MenuAndReviewEnricher.decodeHtmlEntities(obj.optString("extract")).trim()
+                        val pageUrl = obj.optJSONObject("content_urls")
+                            ?.optJSONObject("mobile")
+                            ?.optString("page")
+                            ?.ifBlank { url } ?: url
+                        val imgUrl = obj.optJSONObject("originalimage")?.optString("source")?.trim()
+                            ?.takeIf { it.startsWith("https://") }
+                            ?: obj.optJSONObject("thumbnail")?.optString("source")?.trim()
+                                ?.takeIf { it.startsWith("https://") }
+                            ?: ""
+                        if (extract.isBlank()) throw IOException("Empty Wikipedia extract")
+                        return@withContext Result.success(
+                            ExtractedReview(
+                                sourceName = "Wikipedia",
+                                sourceUrl = pageUrl,
+                                text = extract.take(700),
+                                rating = null,
+                                sentiment = 0.25f,
+                                sourceType = "WIKIPEDIA",
+                                imageUrl = imgUrl
+                            )
+                        )
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    lastErr = e
+                }
             }
+            throw lastErr ?: IOException("Wikipedia summary unavailable")
         }
     }
 
@@ -782,12 +1050,14 @@ class OverpassNominatimClient(
      * Batch-resolves real Wikipedia thumbnail photos for up to 25 place names/titles in one request.
      * Returns map of normalizedTitle -> https thumbnail URL.
      */
-    suspend fun fetchBatchWikipediaImages(titles: List<String>): Map<String, String> = withContext(Dispatchers.IO) {
-        val cleaned = titles.map { it.trim() }.filter { it.length >= 3 }.distinct().take(25)
+    suspend fun fetchBatchWikipediaImages(titles: List<String>, langCode: String = "en"): Map<String, String> = withContext(Dispatchers.IO) {
+        val cleaned = titles.map { it.substringAfter(":").trim() }.filter { it.length >= 2 }.distinct().take(25)
         if (cleaned.isEmpty()) return@withContext emptyMap()
+        val resolved = AppLanguageCatalog.resolveCode(langCode)
+        val safeLang = resolved.lowercase(Locale.ROOT).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
         runCatching {
             val joined = URLEncoder.encode(cleaned.joinToString("|"), "UTF-8")
-            val url = "https://en.wikipedia.org/w/api.php?action=query&titles=$joined&prop=pageimages&piprop=thumbnail&pithumbsize=640&redirects=1&format=json"
+            val url = "https://$safeLang.wikipedia.org/w/api.php?action=query&titles=$joined&prop=pageimages&piprop=thumbnail&pithumbsize=640&redirects=1&format=json"
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", USER_AGENT)
@@ -871,13 +1141,10 @@ class OverpassNominatimClient(
                     }
                     val item = results.getJSONObject(0)
                     val title = item.optString("title")
-                    val rawSnippet = item.optString("snippet")
-                        .replace(Regex("<[^>]+>"), "")
-                        .replace("&quot;", "\"")
-                        .replace("&#039;", "'")
-                        .replace("&amp;", "&")
-                        .trim()
-                    if (rawSnippet.length < 25) throw IOException("Snippet too short")
+                    val rawSnippet = MenuAndReviewEnricher.stripHtml(item.optString("snippet"))
+                    if (rawSnippet.length < 25 || !MenuAndReviewEnricher.isRelevantToPlace("$title $rawSnippet", placeName)) {
+                        throw IOException("No relevant Wikivoyage match")
+                    }
                     val pageUrl = "https://en.wikivoyage.org/wiki/${URLEncoder.encode(title.replace(" ", "_"), "UTF-8")}"
                     ExtractedReview(
                         sourceName = "Wikivoyage",
@@ -910,9 +1177,14 @@ class OverpassNominatimClient(
                     val list = mutableListOf<ExtractedReview>()
                     for (i in 0 until children.length()) {
                         val data = children.optJSONObject(i)?.optJSONObject("data") ?: continue
-                        val title = data.optString("title").trim()
-                        val selfText = data.optString("selftext").trim().take(280)
-                        val permalink = "https://www.reddit.com${data.optString("permalink")}"
+                        val title = MenuAndReviewEnricher.decodeHtmlEntities(data.optString("title")).trim()
+                        val selfText = MenuAndReviewEnricher.decodeHtmlEntities(data.optString("selftext")).trim().take(280)
+                        val rawPermalink = data.optString("permalink").trim()
+                        val permalink = when {
+                            rawPermalink.startsWith("https://") -> rawPermalink
+                            rawPermalink.startsWith("/") -> "https://www.reddit.com$rawPermalink"
+                            else -> ""
+                        }
                         val sub = data.optString("subreddit_name_prefixed").ifBlank { "Community" }
                         val author = data.optString("author").takeIf { it.isNotBlank() && it != "[deleted]" }?.let { "u/$it" }.orEmpty()
                         val combined = if (selfText.length > 20) "$title — $selfText" else title
@@ -923,7 +1195,7 @@ class OverpassNominatimClient(
                                     sourceUrl = permalink,
                                     text = combined,
                                     rating = null,
-                                    sentiment = estimateSentiment(combined),
+                                    sentiment = MenuAndReviewEnricher.estimateSentiment(combined),
                                     authorName = author,
                                     sourceType = "REDDIT"
                                 )
@@ -936,19 +1208,145 @@ class OverpassNominatimClient(
             }
         }
 
-    suspend fun fetchWebReviews(placeName: String, city: String, isFood: Boolean): Result<List<ExtractedReview>> =
-        MenuAndReviewEnricher.fetchWebReviewsFromSearch(httpClient, placeName, city, isFood)
+    data class WikidataDetails(
+        val officialWebsite: String = "",
+        val description: String = "",
+        val imageUrl: String = ""
+    )
 
-    private fun estimateSentiment(text: String): Float {
-        val lower = text.lowercase(Locale.US)
-        val positive = listOf("great", "best", "love", "amazing", "delicious", "worth", "beautiful", "fresh", "friendly", "favorite", "must", "authentic", "cozy", "excellent", "wonderful")
-        val negative = listOf("crowded", "expensive", "overpriced", "slow", "skip", "mediocre", "rude", "dirty", "worst", "disappointing", "long wait", "tourist trap", "bland")
-        val posCount = positive.count { lower.contains(it) }
-        val negCount = negative.count { lower.contains(it) }
-        val total = posCount + negCount
-        if (total == 0) return 0.1f
-        return ((posCount - negCount).toFloat() / total.toFloat()).coerceIn(-1f, 1f)
+    /**
+     * Queries the official public Wikidata API (no anti-bot gate, HTTP 200 JSON) to resolve
+     * a place's official website (P856), short description, and Commons photo (P18) when
+     * OpenStreetMap or Google Maps omitted a website URL.
+     */
+    suspend fun fetchWikidataDetails(
+        placeName: String,
+        lat: Double,
+        lon: Double,
+        langCode: String = "en"
+    ): Result<WikidataDetails?> = withContext(Dispatchers.IO) {
+        if (isGenericPlaceNoun(placeName)) return@withContext Result.success(null)
+        runCatching {
+            val resolved = AppLanguageCatalog.resolveCode(langCode)
+            val safeLang = resolved.lowercase(Locale.ROOT).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
+            val q = URLEncoder.encode(placeName.trim(), "UTF-8")
+            val searchUrl = "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=$q&language=$safeLang&uselang=$safeLang&limit=3&format=json"
+            val searchReq = Request.Builder()
+                .url(searchUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .build()
+            val candidateIds = httpClient.newCall(searchReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Wikidata search HTTP ${resp.code}")
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("search") ?: return@use emptyList()
+                (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.optString("id")?.takeIf { id -> id.startsWith("Q") } }
+            }
+            if (candidateIds.isEmpty()) return@withContext Result.success(null)
+
+            val idsParam = URLEncoder.encode(candidateIds.joinToString("|"), "UTF-8")
+            val entUrl = "https://www.wikidata.org/w/api.php?action=wbgetentities&ids=$idsParam&props=claims|descriptions&languages=$safeLang|en&format=json"
+            val entReq = Request.Builder()
+                .url(entUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .build()
+            httpClient.newCall(entReq).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Wikidata entity HTTP ${resp.code}")
+                val entities = JSONObject(resp.body?.string().orEmpty()).optJSONObject("entities")
+                    ?: return@withContext Result.success(null)
+                for (id in candidateIds) {
+                    val ent = entities.optJSONObject(id) ?: continue
+                    val claims = ent.optJSONObject("claims") ?: continue
+                    // Guard against matching a namesake in a different city using P625 coordinates when present
+                    val coordObj = claims.optJSONArray("P625")?.optJSONObject(0)
+                        ?.optJSONObject("mainsnak")?.optJSONObject("datavalue")?.optJSONObject("value")
+                    if (coordObj != null) {
+                        val cLat = coordObj.optDouble("latitude", Double.NaN)
+                        val cLon = coordObj.optDouble("longitude", Double.NaN)
+                        if (cLat.isFinite() && cLon.isFinite() && distanceKm(lat, lon, cLat, cLon) > 25.0) {
+                            continue
+                        }
+                    } else {
+                        // Skip coordinate-less generic concept items in Wikidata to prevent dictionary definitions on local venues
+                        continue
+                    }
+                    val website = claims.optJSONArray("P856")?.optJSONObject(0)
+                        ?.optJSONObject("mainsnak")?.optJSONObject("datavalue")?.optString("value").orEmpty()
+                        .let { normalizeUrl(it) }
+                    val commonsFile = claims.optJSONArray("P18")?.optJSONObject(0)
+                        ?.optJSONObject("mainsnak")?.optJSONObject("datavalue")?.optString("value").orEmpty()
+                    val imgUrl = if (commonsFile.isNotBlank()) {
+                        "https://commons.wikimedia.org/wiki/Special:FilePath/${URLEncoder.encode(commonsFile.replace(' ', '_'), "UTF-8")}?width=640"
+                    } else ""
+                    val desc = ent.optJSONObject("descriptions")?.let { d ->
+                        d.optJSONObject(safeLang)?.optString("value")
+                            ?: d.optJSONObject("en")?.optString("value")
+                    }.orEmpty()
+                    if (website.isNotBlank() || imgUrl.isNotBlank() || desc.isNotBlank()) {
+                        return@withContext Result.success(WikidataDetails(website, desc, imgUrl))
+                    }
+                }
+                null
+            }
+        }
     }
+
+    /**
+     * Searches Wikipedia articles when exact title summary returns 404, strictly checking
+     * relevance via [MenuAndReviewEnricher.isRelevantToPlace] so unrelated articles are ignored.
+     */
+    suspend fun searchWikipediaFallback(
+        placeName: String,
+        cityLabel: String,
+        langCode: String = "en"
+    ): Result<ExtractedReview?> = withContext(Dispatchers.IO) {
+        if (isGenericPlaceNoun(placeName)) return@withContext Result.success(null)
+        runCatching {
+            val cleanCity = cityLabel.substringBefore(",").trim()
+            val resolved = AppLanguageCatalog.resolveCode(langCode)
+            val safeLang = resolved.lowercase(Locale.ROOT).take(2).takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
+            val q = URLEncoder.encode("\"$placeName\" $cleanCity", "UTF-8")
+            val url = "https://$safeLang.wikipedia.org/w/api.php?action=query&list=search&srsearch=$q&srlimit=3&format=json"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", USER_AGENT)
+                .header("Accept", "application/json")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("Wikipedia search HTTP ${resp.code}")
+                val arr = JSONObject(resp.body?.string().orEmpty())
+                    .optJSONObject("query")?.optJSONArray("search") ?: return@use null
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val title = item.optString("title").trim()
+                    val snippet = MenuAndReviewEnricher.stripHtml(item.optString("snippet"))
+                    // Only accept strong title matches (never generic news articles that briefly mention a venue)
+                    if (title.isNotBlank() && MenuAndReviewEnricher.isRelevantToPlace(title, placeName) && snippet.length >= 30) {
+                        val pageUrl = "https://$safeLang.wikipedia.org/wiki/${URLEncoder.encode(title.replace(' ', '_'), "UTF-8")}"
+                        return@withContext Result.success(
+                            ExtractedReview(
+                                sourceName = "Wikipedia",
+                                sourceUrl = pageUrl,
+                                text = "$title — $snippet",
+                                rating = null,
+                                sentiment = 0.25f,
+                                sourceType = "WIKIPEDIA"
+                            )
+                        )
+                    }
+                }
+                null
+            }
+        }
+    }
+
+    suspend fun fetchWebReviews(
+        placeName: String,
+        city: String,
+        isFood: Boolean,
+        category: String = if (isFood) "FOOD" else "TOURIST"
+    ): Result<List<ExtractedReview>> =
+        MenuAndReviewEnricher.fetchWebReviewsFromSearch(httpClient, placeName, city, isFood, category)
 
     fun isSameHostHash(url: String): String {
         val host = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")

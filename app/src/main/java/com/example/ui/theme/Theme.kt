@@ -33,7 +33,10 @@ private val LightColorScheme = lightColorScheme(
     surfaceContainerHigh = LightSurfaceContainerHigh,
     outline = LightOutline,
     outlineVariant = LightOutlineVariant,
-    error = SignalCrimson
+    error = SignalCrimson,
+    onError = androidx.compose.ui.graphics.Color.White,
+    errorContainer = androidx.compose.ui.graphics.Color(0xFFFFDAD6),
+    onErrorContainer = androidx.compose.ui.graphics.Color(0xFF410002)
 )
 
 private val DarkColorScheme = darkColorScheme(
@@ -60,7 +63,10 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainerHigh = DarkSurfaceContainerHigh,
     outline = DarkOutline,
     outlineVariant = DarkOutlineVariant,
-    error = SignalCrimsonDark
+    error = SignalCrimsonDark,
+    onError = androidx.compose.ui.graphics.Color(0xFF690005),
+    errorContainer = androidx.compose.ui.graphics.Color(0xFF93000A),
+    onErrorContainer = androidx.compose.ui.graphics.Color(0xFFFFDAD6)
 )
 
 val RoamScoutShapes = Shapes(

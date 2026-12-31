@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,15 +16,19 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronRight
@@ -31,9 +37,9 @@ import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Hotel
 import androidx.compose.material.icons.rounded.Museum
 import androidx.compose.material.icons.rounded.OfflinePin
-import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material.icons.rounded.ShoppingBag
+import androidx.compose.material.icons.rounded.Toll
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -73,6 +79,10 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import java.util.Locale
 
 /**
@@ -80,6 +90,7 @@ import java.util.Locale
  * Displays Dining vs. Activity vs. Other spending totals converted via locally stored rates,
  * quick-add buttons, and the day's tap-to-edit expense log.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DayExpenseLoggerCard(
     selectedDayIndex: Int,
@@ -280,18 +291,18 @@ fun DayExpenseLoggerCard(
                 val progressFraction = (dayTotal / dailySpendingLimit.coerceAtLeast(0.01)).toFloat().coerceIn(0f, 1f)
                 val barColor = when {
                     isOverBudget -> MaterialTheme.colorScheme.error
-                    isNearBudget -> WarningGold
-                    else -> PositiveEmerald
+                    isNearBudget -> warningContentColor()
+                    else -> positiveContentColor()
                 }
                 val bannerBg = when {
                     isOverBudget -> MaterialTheme.colorScheme.errorContainer
-                    isNearBudget -> WarningGoldContainer
-                    else -> PositiveEmeraldContainer.copy(alpha = 0.6f)
+                    isNearBudget -> warningContainerColor()
+                    else -> positiveContainerColor()
                 }
                 val bannerFg = when {
                     isOverBudget -> MaterialTheme.colorScheme.onErrorContainer
-                    isNearBudget -> WarningGold
-                    else -> PositiveEmerald
+                    isNearBudget -> warningContentColor()
+                    else -> positiveContentColor()
                 }
                 val statusMessage = when {
                     isOverBudget -> {
@@ -403,9 +414,10 @@ fun DayExpenseLoggerCard(
                         }
                     }
 
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         SpendLegendChip(
                             label = "Dining",
@@ -609,9 +621,10 @@ private fun categoryVisuals(
     "Food & Dining" -> Icons.Rounded.Restaurant to diningColor
     "Sightseeing" -> Icons.Rounded.Museum to activityColor
     "Transport" -> Icons.Rounded.DirectionsTransit to otherColor
+    "Tolls & Fees" -> Icons.Rounded.Toll to otherColor
     "Lodging" -> Icons.Rounded.Hotel to otherColor
     "Shopping" -> Icons.Rounded.ShoppingBag to otherColor
-    else -> Icons.Rounded.ReceiptLong to otherColor
+    else -> Icons.AutoMirrored.Rounded.ReceiptLong to otherColor
 }
 
 @Composable
@@ -643,7 +656,12 @@ private fun DailyBudgetLimitDialog(
         onDismissRequest = onDismiss,
         title = { Text("Daily Spending Limit") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "Get alerted when any trip day reaches 80% or exceeds your planned budget in $homeCurrencyCode.",
                     style = MaterialTheme.typography.bodySmall,
@@ -658,6 +676,10 @@ private fun DailyBudgetLimitDialog(
                     },
                     label = { Text("Budget per day ($homeCurrencyCode)") },
                     prefix = { Text(symbol) },
+                    isError = input.isNotEmpty() && parsed <= 0.0,
+                    supportingText = if (input.isNotEmpty() && parsed <= 0.0) {
+                        { Text("Enter a positive budget amount or tap Clear.") }
+                    } else null,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),

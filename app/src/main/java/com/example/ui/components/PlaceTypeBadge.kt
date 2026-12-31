@@ -10,6 +10,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.EvStation
+import androidx.compose.material.icons.rounded.Hotel
 import androidx.compose.material.icons.rounded.LocalGasStation
 import androidx.compose.material.icons.rounded.LocalHospital
 import androidx.compose.material.icons.rounded.LocalParking
@@ -43,15 +44,16 @@ data class PlaceTypeStyle(
 }
 
 object PlaceTypeVisuals {
-    private val tourist = PlaceTypeStyle("TOURIST", "Sight", Icons.Rounded.Place, Color(0xFF006D77), Color(0xFFD5F0F2))
-    private val food = PlaceTypeStyle("FOOD", "Dining", Icons.Rounded.Restaurant, Color(0xFFC2640A), Color(0xFFFDEBD2))
-    private val washroom = PlaceTypeStyle("WASHROOM", "Washroom", Icons.Rounded.Wc, Color(0xFF3949AB), Color(0xFFE3E7FA))
-    private val fuel = PlaceTypeStyle("FUEL", "Fuel & EV", Icons.Rounded.LocalGasStation, Color(0xFFC62828), Color(0xFFFCE2E2))
-    private val ev = PlaceTypeStyle("EV", "EV Charge", Icons.Rounded.EvStation, Color(0xFF00796B), Color(0xFFD6F2EE))
-    private val restArea = PlaceTypeStyle("REST_AREA", "Rest Area", Icons.Rounded.Park, Color(0xFF2E7D32), Color(0xFFDDF3DF))
-    private val shopping = PlaceTypeStyle("SHOPPING", "Break Shop", Icons.Rounded.ShoppingBag, Color(0xFF6A1B9A), Color(0xFFF1E2FA))
-    private val medical = PlaceTypeStyle("MEDICAL", "Medical", Icons.Rounded.LocalHospital, Color(0xFFD84315), Color(0xFFFDE4DC))
-    private val parking = PlaceTypeStyle("PARKING", "Parking", Icons.Rounded.LocalParking, Color(0xFF455A64), Color(0xFFE3EBEF))
+    private val tourist = PlaceTypeStyle("TOURIST", "Sight", Icons.Rounded.Place, Color(0xFF005C66), Color(0xFFD5F0F2))
+    private val stay = PlaceTypeStyle("STAY", "Stay", Icons.Rounded.Hotel, Color(0xFF004B80), Color(0xFFD6EAFB))
+    private val food = PlaceTypeStyle("FOOD", "Dining", Icons.Rounded.Restaurant, Color(0xFF9A4600), Color(0xFFFDEBD2))
+    private val washroom = PlaceTypeStyle("WASHROOM", "Washroom", Icons.Rounded.Wc, Color(0xFF303F9F), Color(0xFFE3E7FA))
+    private val fuel = PlaceTypeStyle("FUEL", "Fuel & EV", Icons.Rounded.LocalGasStation, Color(0xFFA61C1C), Color(0xFFFCE2E2))
+    private val ev = PlaceTypeStyle("EV", "EV Charge", Icons.Rounded.EvStation, Color(0xFF006156), Color(0xFFD6F2EE))
+    private val restArea = PlaceTypeStyle("REST_AREA", "Rest Area", Icons.Rounded.Park, Color(0xFF1F6624), Color(0xFFDDF3DF))
+    private val shopping = PlaceTypeStyle("SHOPPING", "Break Shop", Icons.Rounded.ShoppingBag, Color(0xFF5D148A), Color(0xFFF1E2FA))
+    private val medical = PlaceTypeStyle("MEDICAL", "Medical", Icons.Rounded.LocalHospital, Color(0xFFA82C09), Color(0xFFFDE4DC))
+    private val parking = PlaceTypeStyle("PARKING", "Parking", Icons.Rounded.LocalParking, Color(0xFF37474F), Color(0xFFE3EBEF))
 
     val pitStopCategories = setOf("WASHROOM", "FUEL", "REST_AREA", "SHOPPING", "MEDICAL", "PARKING")
 
@@ -66,13 +68,32 @@ object PlaceTypeVisuals {
             cat == "SHOPPING" || sub.contains("convenience") || sub.contains("grocery") || sub.contains("market") -> shopping
             cat == "MEDICAL" || sub.contains("pharmacy") || sub.contains("clinic") || sub.contains("hospital") -> medical
             cat == "PARKING" || sub.contains("parking") -> parking
+            cat == "STAY" || sub.contains("hotel") || sub.contains("hostel") || sub.contains("resort") || sub.contains("guest house") || sub.contains("motel") || sub.contains("lodging") -> stay
             cat == "FOOD" -> food
             else -> tourist
         }
     }
 
+    /** Returns an AA-compliant bright foreground color suitable for dark surfaces. */
+    fun darkSafeAccent(category: String, subType: String = ""): Color {
+        val cat = category.uppercase()
+        val sub = subType.lowercase()
+        return when {
+            cat == "WASHROOM" || sub.contains("toilet") || sub.contains("washroom") -> Color(0xFF9FA8DA)
+            cat == "FUEL" && (sub.contains("ev") || sub.contains("charg")) -> Color(0xFF6ED3C8)
+            cat == "FUEL" || sub.contains("fuel") || sub.contains("gas") -> Color(0xFFEF9A9A)
+            cat == "REST_AREA" || sub.contains("rest area") || sub.contains("picnic") -> Color(0xFF81C784)
+            cat == "SHOPPING" || sub.contains("convenience") || sub.contains("grocery") -> Color(0xFFCE93D8)
+            cat == "MEDICAL" || sub.contains("pharmacy") || sub.contains("hospital") -> Color(0xFFFFAB91)
+            cat == "PARKING" || sub.contains("parking") -> Color(0xFFB0BEC5)
+            cat == "STAY" || sub.contains("hotel") || sub.contains("hostel") -> Color(0xFF90CAF9)
+            cat == "FOOD" -> Color(0xFFF5A46C)
+            else -> Color(0xFF6ED3C8)
+        }
+    }
+
     fun allLegendEntries(): List<PlaceTypeStyle> = listOf(
-        tourist, food, washroom, fuel, restArea, shopping, medical, parking
+        tourist, stay, food, washroom, fuel, restArea, shopping, medical, parking
     )
 
     fun isPitStop(category: String): Boolean = category.uppercase() in pitStopCategories

@@ -25,7 +25,10 @@ object MenuAndReviewEnricher {
     private val junkMenuTokens = listOf(
         "gift card", "delivery fee", "minimum order", "copyright", "privacy",
         "cookie", "shipping", "subtotal", "total ", "service charge", "reservation deposit",
-        "cancellation", "ticket adult", "parking fee", "subscribe", "newsletter", "all rights"
+        "cancellation", "ticket adult", "parking fee", "subscribe", "newsletter", "all rights",
+        "add to cart", "add to bag", "online store", "store stock", "in stock", "out of stock",
+        "sold out", "buy now", "checkout", "shopping cart", "shopping bag", "quantity",
+        "sign in", "log in", "wishlist", "free delivery"
     )
 
     private val dishDictionary = listOf(
@@ -60,12 +63,34 @@ object MenuAndReviewEnricher {
     ).sortedByDescending { it.length }
 
     private val sourceDomainLabels = listOf(
+        "makemytrip." to ("MakeMyTrip" to "OTA"),
+        "agoda." to ("Agoda" to "OTA"),
+        "booking." to ("Booking.com" to "OTA"),
+        "goibibo." to ("Goibibo" to "OTA"),
+        "expedia." to ("Expedia" to "OTA"),
+        "hotels." to ("Hotels.com" to "OTA"),
+        "trivago." to ("Trivago" to "OTA"),
+        "airbnb." to ("Airbnb" to "OTA"),
+        "klook." to ("Klook" to "OTA"),
+        "viator." to ("Viator" to "OTA"),
+        "getyourguide." to ("GetYourGuide" to "OTA"),
+        "easemytrip." to ("EaseMyTrip" to "OTA"),
+        "cleartrip." to ("Cleartrip" to "OTA"),
+        "yatra." to ("Yatra" to "OTA"),
+        "ixigo." to ("Ixigo" to "OTA"),
+        "hostelworld." to ("Hostelworld" to "OTA"),
+        "oyorooms." to ("OYO" to "OTA"),
+        "treebo." to ("Treebo" to "OTA"),
+        "fabhotels." to ("FabHotels" to "OTA"),
         "tripadvisor" to ("TripAdvisor" to "TRIPADVISOR"),
         "yelp." to ("Yelp" to "YELP"),
         "google." to ("Google Reviews" to "GOOGLE"),
         "maps.app.goo.gl" to ("Google Reviews" to "GOOGLE"),
         "zomato." to ("Zomato" to "WEB"),
         "swiggy." to ("Swiggy Dineout" to "WEB"),
+        "eazydiner." to ("EazyDiner" to "WEB"),
+        "justdial." to ("Justdial" to "WEB"),
+        "magicpin." to ("magicpin" to "WEB"),
         "opentable." to ("OpenTable" to "WEB"),
         "resy." to ("Resy" to "WEB"),
         "eater." to ("Eater" to "WEB"),
@@ -77,13 +102,122 @@ object MenuAndReviewEnricher {
         "foursquare." to ("Foursquare" to "WEB")
     )
 
+    fun detectAntiBotChallenge(html: String, statusCode: Int = 200): Boolean {
+        if (statusCode == 202 || statusCode == 403 || statusCode == 429) {
+            val lower = html.lowercase(Locale.US)
+            if (html.isBlank() || lower.contains("captcha") || lower.contains("anomaly") ||
+                lower.contains("challenge") || lower.contains("cf-browser-verification") ||
+                lower.contains("cloudflare") || lower.contains("access denied") ||
+                lower.contains("verify you are human") || lower.contains("perimeterx") ||
+                lower.contains("px-captcha") || lower.contains("akamai") ||
+                lower.contains("robot") || lower.contains("bot detection") ||
+                statusCode == 202 || statusCode == 429
+            ) {
+                return true
+            }
+        }
+        val lower = html.take(12_000).lowercase(Locale.US)
+        return (lower.contains("cf-turnstile") ||
+            lower.contains("checking your browser before accessing") ||
+            lower.contains("verify you are human") ||
+            lower.contains("<title>captcha</title>") ||
+            lower.contains("g-recaptcha") && !lower.contains("review") && html.length < 30_000 ||
+            lower.contains("anomaly-modal") ||
+            lower.contains("px-captcha") ||
+            lower.contains("sorry/index?continue="))
+    }
+
+    fun extractMetaDescription(html: String): String {
+        val patterns = listOf(
+            Regex("""<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']""", RegexOption.IGNORE_CASE)
+        )
+        for (p in patterns) {
+            val raw = p.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val cleaned = decodeHtmlEntities(raw).replace(Regex("\\s+"), " ").trim()
+            if (cleaned.length >= 25) return cleaned.take(420)
+        }
+        return ""
+    }
+
+    /**
+     * Extracts structured rating, review count, price range, check-in/out times, and amenities
+     * from Schema.org Hotel, LodgingBusiness, TouristAttraction, or Restaurant JSON-LD blocks.
+     */
+    fun extractStructuredDetailsFromJsonLd(html: String): String {
+        val blocks = Regex("""<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(html)
+        val details = mutableListOf<String>()
+        for (m in blocks) {
+            val raw = m.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (raw.isBlank()) continue
+            runCatching {
+                val root: Any = if (raw.startsWith("[")) JSONArray(raw) else JSONObject(raw)
+                collectStructuredDetails(root, details)
+            }
+            if (details.size >= 6) break
+        }
+        return details.distinct().joinToString(" · ").take(360)
+    }
+
+    private fun collectStructuredDetails(node: Any?, out: MutableList<String>) {
+        if (node == null || out.size >= 10) return
+        when (node) {
+            is JSONArray -> for (i in 0 until node.length().coerceAtMost(12)) collectStructuredDetails(node.opt(i), out)
+            is JSONObject -> {
+                val typeStr = node.optString("@type").lowercase(Locale.US)
+                val isVenue = listOf("hotel", "lodging", "restaurant", "cafe", "bakery", "bar", "attraction", "museum", "localbusiness", "foodestablishment")
+                    .any { typeStr.contains(it) }
+                if (isVenue) {
+                    val desc = decodeHtmlEntities(node.optString("description")).replace(Regex("\\s+"), " ").trim()
+                    if (desc.length >= 25) out.add(desc.take(260))
+                    val servesCuisine = node.opt("servesCuisine")?.toString()?.replace(Regex("""[\[\]"]+"""), "")?.trim().orEmpty()
+                    if (servesCuisine.isNotBlank()) out.add("Cuisine: $servesCuisine")
+                    val tel = node.optString("telephone").trim()
+                    if (tel.isNotBlank()) out.add("Phone: $tel")
+                    val stars = node.optJSONObject("starRating")?.optString("ratingValue")?.trim().orEmpty()
+                    if (stars.isNotBlank()) out.add("$stars-star property")
+                }
+                val agg = node.optJSONObject("aggregateRating")
+                if (agg != null) {
+                    val valStr = agg.optString("ratingValue").trim()
+                    val countStr = agg.optString("reviewCount").ifBlank { agg.optString("ratingCount") }.trim()
+                    if (valStr.isNotBlank()) {
+                        out.add(if (countStr.isNotBlank()) "Rating $valStr/5 ($countStr reviews)" else "Rating $valStr/5")
+                    }
+                }
+                val priceRange = node.optString("priceRange").trim()
+                if (priceRange.isNotBlank() && priceRange.length <= 36) out.add("Price: $priceRange")
+                val checkIn = node.optString("checkinTime").trim()
+                if (checkIn.isNotBlank()) out.add("Check-in: $checkIn")
+                val checkOut = node.optString("checkoutTime").trim()
+                if (checkOut.isNotBlank()) out.add("Check-out: $checkOut")
+                val amenities = node.optJSONArray("amenityFeature")
+                if (amenities != null && amenities.length() > 0) {
+                    val names = (0 until amenities.length().coerceAtMost(8)).mapNotNull { idx ->
+                        val a = amenities.optJSONObject(idx)
+                        a?.optString("name")?.trim()?.takeIf { it.length in 2..36 }
+                    }
+                    if (names.isNotEmpty()) out.add("Amenities: ${names.joinToString(", ")}")
+                }
+                node.optJSONArray("@graph")?.let { collectStructuredDetails(it, out) }
+            }
+        }
+    }
+
     fun normalizePlaceName(name: String): String {
-        val decomposed = Normalizer.normalize(name.trim(), Normalizer.Form.NFD)
-        return decomposed
-            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-            .lowercase(Locale.US)
+        val raw = name.trim()
+        if (raw.isEmpty()) return ""
+        // Strip Latin combining accents while keeping non-Latin vowel/script marks intact
+        val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFD)
+        val stripped = decomposed.replace(Regex("[\\u0300-\\u036F]+"), "")
+        val recomposed = Normalizer.normalize(stripped, Normalizer.Form.NFC)
+        return recomposed
+            .lowercase(Locale.ROOT)
             .removePrefix("the ")
-            .replace(Regex("[^a-z0-9 ]+"), " ")
+            .replace(Regex("[^\\p{L}\\p{N}\\p{M} ]+"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
     }
@@ -93,10 +227,14 @@ object MenuAndReviewEnricher {
         val normPlace = normalizePlaceName(placeName)
         if (normPlace.isBlank()) return false
         if (normText.contains(normPlace)) return true
-        val coreTokens = normPlace.split(" ").filter {
-            it.length >= 3 && it !in setOf("restaurant", "cafe", "bakery", "bar", "hotel", "museum", "park", "the", "and")
+        val hasCjk = normPlace.any { ch ->
+            ch in '\u3040'..'\u30FF' || ch in '\u4E00'..'\u9FFF' || ch in '\uAC00'..'\uD7AF'
         }
-        if (coreTokens.isEmpty()) return normText.contains(normPlace.take(6))
+        val minTokenLen = if (hasCjk) 2 else 3
+        val coreTokens = normPlace.split(" ").filter {
+            it.length >= minTokenLen && it !in setOf("restaurant", "cafe", "bakery", "bar", "hotel", "museum", "park", "the", "and")
+        }
+        if (coreTokens.isEmpty()) return normText.contains(normPlace.take(if (hasCjk) 2 else 6))
         val hits = coreTokens.count { normText.contains(it) }
         return if (coreTokens.size <= 2) hits == coreTokens.size else hits >= 2
     }
@@ -157,7 +295,8 @@ object MenuAndReviewEnricher {
     fun isLikelyPhotoUrl(url: String): Boolean {
         if (!url.startsWith("https://")) return false
         val lower = url.lowercase(Locale.US)
-        if (lower.endsWith(".svg") || lower.endsWith(".ico") || lower.contains("favicon") || lower.contains("logo") && lower.contains("icon")) return false
+        if (lower.endsWith(".svg") || lower.endsWith(".ico") || lower.contains("favicon")) return false
+        if (Regex("""(?:/|[_\-])(?:site[_\-]?)?logo(?:[_\-.]|$)""").containsMatchIn(lower)) return false
         if (lower.contains("placeholder") || lower.contains("1x1") || lower.contains("spacer")) return false
         return true
     }
@@ -185,7 +324,7 @@ object MenuAndReviewEnricher {
 
     private fun extractImageRecursive(node: Any?): String {
         when (node) {
-            is String -> if (node.startsWith("http")) return node
+            is String -> if (node.startsWith("http") && isLikelyPhotoUrl(node.replaceFirst("http://", "https://"))) return node
             is JSONArray -> {
                 for (i in 0 until node.length().coerceAtMost(8)) {
                     val found = extractImageRecursive(node.opt(i))
@@ -193,6 +332,11 @@ object MenuAndReviewEnricher {
                 }
             }
             is JSONObject -> {
+                // Schema.org ImageObject uses url / contentUrl
+                val directUrl = node.optString("contentUrl").ifBlank { node.optString("url") }.trim()
+                if (directUrl.startsWith("http") && node.optString("@type").contains("Image", ignoreCase = true) && isLikelyPhotoUrl(directUrl.replaceFirst("http://", "https://"))) {
+                    return directUrl
+                }
                 val img = node.opt("image")
                 val found = extractImageRecursive(img)
                 if (found.isNotBlank()) return found
@@ -206,7 +350,7 @@ object MenuAndReviewEnricher {
     fun discoverMenuPageUrls(html: String, baseUrl: String): List<String> {
         val baseHost = runCatching { URI(baseUrl).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
         val hrefRegex = Regex("""<a[^>]+href=["']([^"'#]+)["'][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val hints = listOf("/menu", "food-menu", "dinner-menu", "lunch-menu", "/dining", "/carte", "/speisekarte", "/menue", "/dishes", "/eat")
+        val hints = listOf("/menu", "food-menu", "dinner-menu", "lunch-menu", "/dining", "/restaurant", "/rooms", "/suites", "/facilities", "/carte", "/speisekarte", "/menue", "/dishes", "/eat")
         val found = linkedSetOf<String>()
         for (m in hrefRegex.findAll(html)) {
             val href = m.groupValues.getOrNull(1).orEmpty().trim()
@@ -216,13 +360,13 @@ object MenuAndReviewEnricher {
             if (resolved.isBlank() || resolved == baseUrl) continue
             val targetHost = runCatching { URI(resolved).host?.lowercase(Locale.US).orEmpty() }.getOrDefault("")
             val isMenuLike = hints.any { resolved.lowercase(Locale.US).contains(it) } ||
-                label in setOf("menu", "our menu", "view menu", "food", "food menu", "dining", "la carte", "carte")
+                label in setOf("menu", "our menu", "view menu", "food", "food menu", "dining", "rooms", "suites", "la carte", "carte")
             val sameDomainOrMenuPlatform = targetHost == baseHost ||
                 targetHost.contains("toasttab.com") || targetHost.contains("getbento.com") ||
                 targetHost.contains("square.site") || targetHost.contains("menupages.com")
             if (isMenuLike && sameDomainOrMenuPlatform) {
                 found.add(resolved)
-                if (found.size >= 3) break
+                if (found.size >= 4) break
             }
         }
         return found.toList()
@@ -324,9 +468,16 @@ object MenuAndReviewEnricher {
                 if (typeStr == "review" || node.has("reviewBody")) {
                     val body = node.optString("reviewBody").replace(Regex("\\s+"), " ").trim().take(480)
                     if (body.length >= 25) {
-                        val authorObj = node.opt("author")
+                        val authorObj: Any? = node.opt("author")
                         val authorName = when (authorObj) {
                             is JSONObject -> authorObj.optString("name").trim()
+                            is JSONArray -> (0 until authorObj.length()).firstNotNullOfOrNull { idx ->
+                                when (val el: Any? = authorObj.opt(idx)) {
+                                    is JSONObject -> el.optString("name").trim().takeIf { it.isNotBlank() }
+                                    is String -> el.trim().takeIf { it.isNotBlank() }
+                                    else -> null
+                                }
+                            }.orEmpty()
                             is String -> authorObj.trim()
                             else -> ""
                         }
@@ -360,6 +511,8 @@ object MenuAndReviewEnricher {
         if (lower.length < 3 || lower.length > 78) return true
         if (junkMenuTokens.any { lower.contains(it) }) return true
         if (lower.count { it.isLetter() } < 3) return true
+        // Reject quantity-selector / pagination sequences like "1 2 3 4 5 6 7 8 9 10"
+        if (Regex("""(?:\b\d+\s+){3,}\d+\b""").containsMatchIn(lower)) return true
         return false
     }
 
@@ -376,28 +529,21 @@ object MenuAndReviewEnricher {
         if (placeCategory != "FOOD" || reviews.isEmpty()) return emptyList()
         val counts = linkedMapOf<String, Int>()
         val sampleContext = mutableMapOf<String, String>()
-        val sourceUrlMap = mutableMapOf<String, String>()
         val sectionMap = mutableMapOf<String, String>()
 
         for (rev in reviews) {
-            val lower = rev.text.lowercase(Locale.US)
-            // Dictionary-based exact dish hits
+            val lower = rev.text.lowercase(Locale.ROOT)
+            // Dictionary-based exact dish hits (preserve counts when both general & specific dishes appear)
+            val matchedThisReview = mutableListOf<String>()
             for (dish in dishDictionary) {
                 val pattern = Regex("""\b${Regex.escape(dish)}\b""")
                 if (pattern.containsMatchIn(lower)) {
-                    // Avoid double-counting substrings like "ramen" when "tonkotsu ramen" already hit
-                    val alreadyLonger = counts.keys.any { existing -> existing != dish && existing.contains(dish) }
-                    if (!alreadyLonger) {
-                        val display = dish.split(" ").joinToString(" ") { w ->
-                            w.replaceFirstChar { it.uppercase() }
-                        }
+                    val alreadyLongerInThisReview = matchedThisReview.any { it.contains(dish) }
+                    if (!alreadyLongerInThisReview) {
+                        matchedThisReview.add(dish)
                         counts[dish] = (counts[dish] ?: 0) + 1
                         sampleContext.putIfAbsent(dish, extractShortSentenceAround(rev.text, dish))
-                        sourceUrlMap.putIfAbsent(dish, rev.sourceUrl)
                         sectionMap.putIfAbsent(dish, sectionForDish(dish))
-                        // If a shorter substring was added earlier, remove it in favor of the specific dish
-                        val shorterKeys = counts.keys.filter { it != dish && dish.contains(it) }
-                        shorterKeys.forEach { counts.remove(it) }
                     }
                 }
             }
@@ -440,28 +586,35 @@ object MenuAndReviewEnricher {
     fun deduplicateReviews(reviews: List<ReviewSnippetEntity>): List<ReviewSnippetEntity> {
         val seen = mutableSetOf<String>()
         return reviews.filter { r ->
-            val key = r.text.lowercase(Locale.US)
-                .replace(Regex("[^a-z0-9]+"), " ")
-                .trim()
-                .take(65)
-            key.length >= 12 && seen.add("${r.sourceType}:$key")
+            val key = normalizePlaceName(r.text).take(65)
+            val hasCjk = key.any { ch ->
+                ch in '\u3040'..'\u30FF' || ch in '\u4E00'..'\u9FFF' || ch in '\uAC00'..'\uD7AF'
+            }
+            val minLen = if (hasCjk) 6 else 12
+            key.length >= minLen && seen.add("${r.sourceType}:$key")
         }
     }
 
     /**
      * Fetches real public web snippets mentioning the place across Google Reviews mirrors,
-     * TripAdvisor, Yelp, Zomato, Eater, Michelin, and travel blogs via DuckDuckGo HTML search.
-     * Gracefully returns empty list if rate-limited or offline.
+     * MakeMyTrip, Agoda, Booking.com, TripAdvisor, Yelp, Zomato, Eater, Michelin, and travel blogs
+     * via DuckDuckGo Lite search. Returns a clear failure when rate-limited or bot-gated (HTTP 202/403/429)
+     * so Obscura Scout Lab surfaces exact diagnostics instead of failing silently.
      */
     suspend fun fetchWebReviewsFromSearch(
         httpClient: OkHttpClient,
         placeName: String,
         cityLabel: String,
-        isFood: Boolean
+        isFood: Boolean,
+        category: String = if (isFood) "FOOD" else "TOURIST"
     ): Result<List<ExtractedReview>> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanCity = cityLabel.substringBefore(",").trim()
-            val intentTerms = if (isFood) "reviews menu" else "reviews guide"
+            val intentTerms = when {
+                category.equals("STAY", ignoreCase = true) -> "booking agoda makemytrip reviews hotel"
+                isFood -> "reviews menu zomato tripadvisor"
+                else -> "reviews guide tripadvisor klook tickets"
+            }
             val query = URLEncoder.encode("\"$placeName\" $cleanCity $intentTerms", "UTF-8")
             val url = "https://lite.duckduckgo.com/lite/?q=$query"
             val req = Request.Builder()
@@ -471,26 +624,37 @@ object MenuAndReviewEnricher {
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext Result.success(emptyList())
                 val html = resp.body?.string().orEmpty().take(200_000)
+                if (detectAntiBotChallenge(html, resp.code)) {
+                    throw java.io.IOException("Web search returned bot-verification gate (HTTP ${resp.code})")
+                }
+                if (!resp.isSuccessful) {
+                    throw java.io.IOException("Web search HTTP ${resp.code}")
+                }
                 parseDuckDuckGoLite(html, placeName)
             }
         }
     }
 
-    private fun parseDuckDuckGoLite(html: String, placeName: String): List<ExtractedReview> {
-        val linkRegex = Regex("""<a[^>]+class=['"]result-link['"][^>]+href=['"]([^'"]+)['"][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val snippetRegex = Regex("""<td[^>]+class=['"]result-snippet['"][^>]*>(.*?)</td>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val links = linkRegex.findAll(html).toList()
-        val snippets = snippetRegex.findAll(html).toList()
+    internal fun parseDuckDuckGoLite(html: String, placeName: String): List<ExtractedReview> {
+        val linkRegex = Regex("""<a[^>]+class=['"][^'"]*result-link[^'"]*['"][^>]+href=['"]([^'"]+)['"][^>]*>(.*?)</a>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val snippetRegex = Regex("""<td[^>]+class=['"][^'"]*result-snippet[^'"]*['"][^>]*>(.*?)</td>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val results = mutableListOf<ExtractedReview>()
 
-        val count = minOf(links.size, snippets.size, 8)
-        for (i in 0 until count) {
-            val rawHref = links[i].groupValues.getOrNull(1).orEmpty()
+        // Pair each result-link strictly with the snippet that appears before the next result-link
+        // so rows missing a snippet never misalign subsequent results.
+        val linkMatches = linkRegex.findAll(html).toList()
+        for (i in linkMatches.indices) {
+            if (results.size >= 8) break
+            val linkMatch = linkMatches[i]
+            val blockEnd = linkMatches.getOrNull(i + 1)?.range?.first ?: html.length
+            val block = html.substring(linkMatch.range.last + 1, blockEnd)
+            val snippetMatch = snippetRegex.find(block) ?: continue
+
+            val rawHref = linkMatch.groupValues.getOrNull(1).orEmpty()
             val cleanUrl = unwrapDuckDuckGoUrl(rawHref)
-            val title = stripHtml(links[i].groupValues.getOrNull(2).orEmpty())
-            val snippet = stripHtml(snippets[i].groupValues.getOrNull(1).orEmpty())
+            val title = stripHtml(linkMatch.groupValues.getOrNull(2).orEmpty())
+            val snippet = stripHtml(snippetMatch.groupValues.getOrNull(1).orEmpty())
             val combined = "$title — $snippet".trim(' ', '—', '-')
             if (snippet.length < 30 || !isRelevantToPlace("$title $snippet", placeName)) continue
             val (sourceName, sourceType) = detectSourceLabel(cleanUrl, "Web Review")
@@ -514,33 +678,69 @@ object MenuAndReviewEnricher {
             val encodedTarget = decoded.substringAfter("uddg=").substringBefore("&")
             return runCatching { java.net.URLDecoder.decode(encodedTarget, "UTF-8") }.getOrDefault(decoded)
         }
-        return if (decoded.startsWith("http")) decoded else "https:$decoded"
+        return when {
+            decoded.startsWith("https://") || decoded.startsWith("http://") -> decoded
+            decoded.startsWith("//") -> "https:$decoded"
+            else -> decoded
+        }
     }
 
-    private fun stripHtml(raw: String): String {
-        return raw
-            .replace(Regex("<[^>]+>"), " ")
+    fun decodeHtmlEntities(raw: String): String {
+        if (!raw.contains('&')) return raw
+        var out = raw
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
+            .replace("&apos;", "'")
             .replace("&#39;", "'")
             .replace("&#x27;", "'")
+            .replace("&#039;", "'")
             .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&rsquo;", "’")
+            .replace("&lsquo;", "‘")
+            .replace("&rdquo;", "”")
+            .replace("&ldquo;", "“")
+            .replace("&ndash;", "–")
+            .replace("&mdash;", "—")
+            .replace("&hellip;", "…")
+        out = Regex("&#x([0-9a-fA-F]{1,6});").replace(out) { m ->
+            val cp = m.groupValues[1].toIntOrNull(16)
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        out = Regex("&#([0-9]{1,7});").replace(out) { m ->
+            val cp = m.groupValues[1].toIntOrNull()
+            if (cp != null && Character.isValidCodePoint(cp)) String(Character.toChars(cp)) else m.value
+        }
+        return out
+    }
+
+    fun stripHtml(raw: String): String {
+        return decodeHtmlEntities(raw.replace(Regex("<[^>]+>"), " "))
             .replace(Regex("\\s+"), " ")
             .trim()
     }
 
-    private fun extractStarRating(text: String): Float? {
-        val m = Regex("""([1-5](?:\.\d)?)\s*/\s*5|([1-5](?:\.\d)?)\s*(?:out of 5|stars?)""", RegexOption.IGNORE_CASE).find(text)
+    fun extractStarRating(text: String): Float? {
+        // Ignore hotel property classifications (e.g. "5 star hotel", "4-star resort") so they are not shown as guest review ratings
+        val sanitized = text.replace(
+            Regex("""[1-5](?:\.\d)?[\s\-]+stars?\s+(?:hotels?|resorts?|propert(?:y|ies)|luxury|business|boutique|stays?|accommodations?|lodging)""", RegexOption.IGNORE_CASE),
+            " "
+        )
+        val m = Regex("""([1-5](?:\.\d)?)\s*/\s*5|([1-5](?:\.\d)?)\s*(?:out of 5|stars?)""", RegexOption.IGNORE_CASE).find(sanitized)
         val valStr = m?.groupValues?.getOrNull(1)?.ifBlank { m.groupValues.getOrNull(2) }
         return valStr?.toFloatOrNull()?.takeIf { it in 1f..5f }
     }
 
-    private fun estimateSentiment(text: String): Float {
-        val lower = text.lowercase(Locale.US)
-        val pos = listOf("great", "amazing", "best", "delicious", "fresh", "love", "friendly", "cozy", "stunning", "authentic", "worth", "favorite", "excellent", "wonderful", "recommend")
-        val neg = listOf("bad", "slow", "rude", "overpriced", "crowded", "cold", "bland", "disappointing", "avoid", "dirty", "worst", "mediocre", "long wait")
-        val p = pos.count { lower.contains(it) }
-        val n = neg.count { lower.contains(it) }
+    fun estimateSentiment(text: String): Float {
+        // Mask benign food phrases that contain words like "cold" or "not bad"
+        val cleaned = text.lowercase(Locale.ROOT)
+            .replace(Regex("""\bcold\s+(?:brew|cuts?|noodles?|soba|salad|drinks?|beer|tea|foam|press|platter)\b"""), " ")
+            .replace(Regex("""\bnot\s+(?:bad|overpriced|disappointing|bland|slow|crowded)\b"""), " good ")
+        val pos = listOf("great", "amazing", "best", "delicious", "fresh", "love", "loved", "friendly", "cozy", "stunning", "authentic", "worth", "favorite", "excellent", "wonderful", "recommend", "tasty", "beautiful", "must visit")
+        val neg = listOf("bad", "slow", "rude", "overpriced", "crowded", "cold", "bland", "disappointing", "avoid", "dirty", "worst", "mediocre", "long wait", "tourist trap", "skip", "terrible", "awful")
+        val p = pos.count { Regex("""\b${Regex.escape(it)}\b""").containsMatchIn(cleaned) }
+        val n = neg.count { Regex("""\b${Regex.escape(it)}\b""").containsMatchIn(cleaned) }
         if (p + n == 0) return 0.1f
         return ((p - n).toFloat() / (p + n)).coerceIn(-1f, 1f)
     }

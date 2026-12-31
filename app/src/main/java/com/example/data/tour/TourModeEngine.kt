@@ -49,10 +49,17 @@ data class TourUiState(
     val currentLat: Double? = null,
     val currentLon: Double? = null,
     val currentSpeedKmh: Float = 0f,
+    val liveHeadingDeg: Float? = null,
     val lastScanLat: Double? = null,
     val lastScanLon: Double? = null,
-    val statusText: String = "Tour Mode idle — tap Start Tour to begin live scouting & trip recording",
-    val isScanningPitStops: Boolean = false
+    val lastUpdatedAt: Long = 0L,
+    val recentBreadcrumbs: List<Pair<Double, Double>> = emptyList(),
+    val isPreviewListening: Boolean = false,
+    val statusText: String = "Live map ready — tap Start Live to record & auto-log tolls",
+    val isScanningPitStops: Boolean = false,
+    val approachingTollText: String? = null,
+    val sessionTollsCount: Int = 0,
+    val sessionTollTotalText: String = ""
 )
 
 class TourModeEngine(private val context: Context) {
@@ -62,18 +69,23 @@ class TourModeEngine(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var locationCallback: LocationCallback? = null
+    private var previewCallback: LocationCallback? = null
     private var tickerJob: Job? = null
+    private var previewTickerJob: Job? = null
     private var lastLat: Double? = null
     private var lastLon: Double? = null
+    private var lastPeriodicRefreshMs: Long = 0L
     private var breakIntervalMin: Int = 90
-    private var autoScanThresholdKm: Double = 1.0
+    private var autoScanThresholdKm: Double = 0.5
 
     private val _state = MutableStateFlow(TourUiState())
     val state: StateFlow<TourUiState> = _state.asStateFlow()
 
     var onBreadcrumb: ((lat: Double, lon: Double, speedMps: Float) -> Unit)? = null
     var onAutoScanNeeded: ((lat: Double, lon: Double) -> Unit)? = null
+    var onPeriodicRefreshNeeded: ((lat: Double, lon: Double) -> Unit)? = null
     var onBreakDueChanged: ((due: Boolean, minutesSinceBreak: Int) -> Unit)? = null
+    var onLocationFix: ((lat: Double, lon: Double, accuracyMeters: Float?, timestampMs: Long) -> Unit)? = null
 
     fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(
@@ -91,6 +103,102 @@ class TourModeEngine(private val context: Context) {
         recomputeTimers()
     }
 
+    private var hasRealGpsFix: Boolean = false
+
+    /**
+     * Keeps the preview origin synced to the active area center whenever no real GPS fix
+     * has arrived yet, preventing stale fallback coordinates (e.g. default city) after
+     * onboarding or switching areas.
+     */
+    fun syncFallbackCenter(lat: Double, lon: Double) {
+        if (_state.value.isRecording || hasRealGpsFix) return
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+        _state.update { s ->
+            s.copy(currentLat = lat, currentLon = lon)
+        }
+    }
+
+    /**
+     * Begins lightweight live GPS updates + periodic nearby refreshes whenever the Tour Mode
+     * map window is visible on screen — even before the user taps Start Live recording.
+     */
+    @SuppressLint("MissingPermission")
+    fun startLivePreview(fallbackLat: Double, fallbackLon: Double) {
+        if (_state.value.isRecording || _state.value.isPreviewListening) return
+        val now = System.currentTimeMillis()
+        _state.update { s ->
+            s.copy(
+                isPreviewListening = true,
+                currentLat = if (hasRealGpsFix) (s.currentLat ?: fallbackLat) else fallbackLat,
+                currentLon = if (hasRealGpsFix) (s.currentLon ?: fallbackLon) else fallbackLon,
+                lastUpdatedAt = if (s.lastUpdatedAt == 0L) now else s.lastUpdatedAt,
+                statusText = if (hasLocationPermission()) "Live map syncing nearby places…" else "Showing nearby map (grant GPS for live tracking)"
+            )
+        }
+        if (hasLocationPermission()) {
+            val req = LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 8_000L)
+                .setMinUpdateIntervalMillis(4_000L)
+                .setMinUpdateDistanceMeters(10f)
+                .build()
+            val cb = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                    val loc = result.lastLocation ?: return
+                    if (_state.value.isRecording) return
+                    val lat = loc.latitude
+                    val lon = loc.longitude
+                    if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+                    hasRealGpsFix = true
+                    val heading = if (loc.hasBearing() && loc.bearing.isFinite()) loc.bearing else null
+                    val speedKmh = if (loc.hasSpeed() && loc.speed.isFinite()) loc.speed.coerceAtLeast(0f) * 3.6f else 0f
+                    val prevScanLat = _state.value.lastScanLat
+                    val prevScanLon = _state.value.lastScanLon
+                    val moved = if (prevScanLat != null && prevScanLon != null) {
+                        OverpassNominatimClient.distanceKm(prevScanLat, prevScanLon, lat, lon)
+                    } else Double.MAX_VALUE
+                    _state.update {
+                        it.copy(
+                            currentLat = lat,
+                            currentLon = lon,
+                            currentSpeedKmh = speedKmh,
+                            liveHeadingDeg = heading ?: it.liveHeadingDeg,
+                            lastScanLat = if (moved >= 0.3) lat else it.lastScanLat,
+                            lastScanLon = if (moved >= 0.3) lon else it.lastScanLon,
+                            lastUpdatedAt = System.currentTimeMillis(),
+                            statusText = "Live nearby radar · GPS locked"
+                        )
+                    }
+                    if (moved >= 0.3) {
+                        lastPeriodicRefreshMs = System.currentTimeMillis()
+                        onPeriodicRefreshNeeded?.invoke(lat, lon)
+                    }
+                }
+            }
+            previewCallback = cb
+            runCatching { fusedClient.requestLocationUpdates(req, cb, Looper.getMainLooper()) }
+        }
+
+        previewTickerJob?.cancel()
+        previewTickerJob = scope.launch {
+            while (_state.value.isPreviewListening && !_state.value.isRecording) {
+                delay(45_000L)
+                val lat = _state.value.currentLat ?: fallbackLat
+                val lon = _state.value.currentLon ?: fallbackLon
+                if (System.currentTimeMillis() - lastPeriodicRefreshMs >= 40_000L) {
+                    lastPeriodicRefreshMs = System.currentTimeMillis()
+                    onPeriodicRefreshNeeded?.invoke(lat, lon)
+                }
+            }
+        }
+    }
+
+    fun stopLivePreview() {
+        previewCallback?.let { cb -> runCatching { fusedClient.removeLocationUpdates(cb) } }
+        previewCallback = null
+        previewTickerJob?.cancel()
+        previewTickerJob = null
+        _state.update { it.copy(isPreviewListening = false) }
+    }
+
     @SuppressLint("MissingPermission")
     fun startTour(
         sessionId: Long,
@@ -100,12 +208,15 @@ class TourModeEngine(private val context: Context) {
         autoScanKm: Double,
         breakIntervalMinutes: Int
     ) {
+        stopLivePreview()
         stopInternal(resetSession = false)
         autoScanThresholdKm = autoScanKm.coerceIn(0.3, 5.0)
         breakIntervalMin = breakIntervalMinutes.coerceIn(20, 240)
         val now = System.currentTimeMillis()
         lastLat = initialLat
         lastLon = initialLon
+        lastPeriodicRefreshMs = now
+        val initialTrail = if (initialLat != null && initialLon != null) listOf(initialLat to initialLon) else emptyList()
 
         _state.value = TourUiState(
             isRecording = true,
@@ -117,19 +228,21 @@ class TourModeEngine(private val context: Context) {
             minutesSinceBreak = 0,
             breakDue = false,
             totalDistanceKm = 0.0,
-            pointCount = if (initialLat != null && initialLon != null) 1 else 0,
+            pointCount = initialTrail.size,
             momentCount = 0,
             currentLat = initialLat,
             currentLon = initialLon,
             lastScanLat = initialLat,
             lastScanLon = initialLon,
-            statusText = "Live scouting active · monitoring sights, dining & pit stops"
+            lastUpdatedAt = now,
+            recentBreadcrumbs = initialTrail,
+            statusText = "Live tracking · map & nearby spots auto-refreshing"
         )
 
         if (hasLocationPermission()) {
-            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 8_000L)
-                .setMinUpdateIntervalMillis(4_000L)
-                .setMinUpdateDistanceMeters(15f)
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L)
+                .setMinUpdateIntervalMillis(3_000L)
+                .setMinUpdateDistanceMeters(8f)
                 .build()
 
             val cb = object : LocationCallback() {
@@ -146,7 +259,7 @@ class TourModeEngine(private val context: Context) {
             }
         } else {
             _state.update {
-                it.copy(statusText = "Recording tour using map center (grant location permission for live GPS)")
+                it.copy(statusText = "Recording with map center (grant GPS for live trail)")
             }
         }
 
@@ -154,6 +267,14 @@ class TourModeEngine(private val context: Context) {
             while (_state.value.isRecording) {
                 delay(15_000L)
                 recomputeTimers()
+                val s = _state.value
+                val nowTick = System.currentTimeMillis()
+                val lat = s.currentLat
+                val lon = s.currentLon
+                if (lat != null && lon != null && nowTick - lastPeriodicRefreshMs >= 45_000L) {
+                    lastPeriodicRefreshMs = nowTick
+                    onPeriodicRefreshNeeded?.invoke(lat, lon)
+                }
             }
         }
     }
@@ -162,7 +283,10 @@ class TourModeEngine(private val context: Context) {
         if (!_state.value.isRecording) return
         val lat = location.latitude
         val lon = location.longitude
-        val speedMps = if (location.hasSpeed()) location.speed.coerceAtLeast(0f) else 0f
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+        // Ignore very coarse cell-tower jumps once we already have an anchor point
+        if (lastLat != null && location.hasAccuracy() && location.accuracy > 150f) return
+        val speedMps = if (location.hasSpeed() && location.speed.isFinite()) location.speed.coerceAtLeast(0f) else 0f
 
         val prevLat = lastLat
         val prevLon = lastLon
@@ -184,26 +308,48 @@ class TourModeEngine(private val context: Context) {
             OverpassNominatimClient.distanceKm(scanLat, scanLon, lat, lon)
         } else Double.MAX_VALUE
 
+        val heading = if (location.hasBearing() && location.bearing.isFinite()) location.bearing else null
         val shouldScan = movedFromScanKm >= autoScanThresholdKm
+        val nowMs = System.currentTimeMillis()
         _state.update { s ->
+            val updatedTrail = if (countedDelta > 0.0 || prevLat == null) {
+                (s.recentBreadcrumbs + (lat to lon)).takeLast(180)
+            } else s.recentBreadcrumbs
             s.copy(
                 totalDistanceKm = s.totalDistanceKm + countedDelta,
                 pointCount = s.pointCount + if (countedDelta > 0.0 || prevLat == null) 1 else 0,
                 currentLat = lat,
                 currentLon = lon,
                 currentSpeedKmh = speedMps * 3.6f,
+                liveHeadingDeg = heading ?: s.liveHeadingDeg,
                 lastScanLat = if (shouldScan) lat else s.lastScanLat,
                 lastScanLon = if (shouldScan) lon else s.lastScanLon,
+                lastUpdatedAt = nowMs,
+                recentBreadcrumbs = updatedTrail,
                 statusText = if (shouldScan) {
-                    "Moved ${String.format(Locale.US, "%.1f", movedFromScanKm)} km — auto-scouting nearby places & pit stops"
+                    "Moved ${String.format(Locale.US, "%.1f", movedFromScanKm)} km — updating map & nearby"
                 } else {
                     s.statusText
                 }
             )
         }
 
+        val accuracy = if (location.hasAccuracy() && location.accuracy.isFinite()) location.accuracy else null
+        onLocationFix?.invoke(lat, lon, accuracy, nowMs)
+
         if (shouldScan) {
+            lastPeriodicRefreshMs = nowMs
             onAutoScanNeeded?.invoke(lat, lon)
+        }
+    }
+
+    fun updateTollOverlay(approachingText: String?, crossedCount: Int, totalFormatted: String) {
+        _state.update {
+            it.copy(
+                approachingTollText = approachingText,
+                sessionTollsCount = crossedCount,
+                sessionTollTotalText = totalFormatted
+            )
         }
     }
 
@@ -215,6 +361,7 @@ class TourModeEngine(private val context: Context) {
         _state.update {
             it.copy(
                 isScanningPitStops = scanning,
+                lastUpdatedAt = if (!scanning) System.currentTimeMillis() else it.lastUpdatedAt,
                 statusText = message ?: it.statusText
             )
         }
@@ -279,10 +426,44 @@ class TourModeEngine(private val context: Context) {
     }
 
     fun shutdown() {
+        stopLivePreview()
         stopInternal(resetSession = true)
     }
 
     companion object {
+        /**
+         * Returns a unified live-sorted feed of ALL nearby items (Sights, Food, Stays, and
+         * enabled pit stops) with real distance and ETA for the Tour Mode live map & carousel.
+         */
+        fun computeLiveNearbyItems(
+            places: List<PlaceEntity>,
+            originLat: Double,
+            originLon: Double,
+            speedKmh: Float,
+            enabledPitCategories: Set<String>,
+            maxRadiusKm: Double = 8.0,
+            maxCount: Int = 50
+        ): List<UpcomingPitStop> {
+            val effectiveSpeedKmh = when {
+                speedKmh >= 12f -> speedKmh.toDouble().coerceAtMost(110.0)
+                else -> 34.0
+            }
+            return places
+                .filter { p ->
+                    val cat = p.category.uppercase(Locale.US)
+                    !PlaceTypeVisuals.isPitStop(cat) || cat in enabledPitCategories
+                }
+                .mapNotNull { p ->
+                    val dist = OverpassNominatimClient.distanceKm(originLat, originLon, p.lat, p.lon)
+                    if (!dist.isFinite()) return@mapNotNull null
+                    val etaMin = ((dist / effectiveSpeedKmh) * 60.0).roundToInt().coerceAtLeast(1)
+                    UpcomingPitStop(place = p.copy(distanceKm = dist), distanceKm = dist, etaMinutes = etaMin)
+                }
+                .filter { it.distanceKm <= maxRadiusKm.coerceAtLeast(1.0) }
+                .sortedBy { it.distanceKm }
+                .take(maxCount)
+        }
+
         fun computeUpcomingPitStops(
             places: List<PlaceEntity>,
             originLat: Double,
@@ -300,8 +481,9 @@ class TourModeEngine(private val context: Context) {
                     val cat = p.category.uppercase(Locale.US)
                     PlaceTypeVisuals.isPitStop(cat) && cat in enabledCategories
                 }
-                .map { p ->
+                .mapNotNull { p ->
                     val dist = OverpassNominatimClient.distanceKm(originLat, originLon, p.lat, p.lon)
+                    if (!dist.isFinite()) return@mapNotNull null
                     val etaMin = ((dist / effectiveSpeedKmh) * 60.0).roundToInt().coerceAtLeast(1)
                     UpcomingPitStop(place = p.copy(distanceKm = dist), distanceKm = dist, etaMinutes = etaMin)
                 }

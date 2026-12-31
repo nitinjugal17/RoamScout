@@ -1,6 +1,9 @@
 package com.example.ui.theme
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 // Roam Scout 2.0 — Editorial Atlas Palette (Deep Alpine Spruce & Vivid Terracotta)
 val ScoutTealPrimary = Color(0xFF0B5D56)
@@ -8,7 +11,7 @@ val ScoutTealOnPrimary = Color(0xFFFFFFFF)
 val ScoutTealContainer = Color(0xFFD2ECE7)
 val ScoutTealOnContainer = Color(0xFF00201C)
 
-val ScoutAmberSecondary = Color(0xFFE06D2F)
+val ScoutAmberSecondary = Color(0xFFB84E14)
 val ScoutAmberOnSecondary = Color(0xFFFFFFFF)
 val ScoutAmberContainer = Color(0xFFFCE9DB)
 val ScoutAmberOnContainer = Color(0xFF361400)
@@ -60,7 +63,36 @@ val DarkSurfaceContainerHigh = Color(0xFF22373A)
 
 val SignalCrimson = Color(0xFFBA1A1A)
 val SignalCrimsonDark = Color(0xFFFFB4AB)
-val PositiveEmerald = Color(0xFF167B53)
+val PositiveEmerald = Color(0xFF0E6642)
 val PositiveEmeraldContainer = Color(0xFFD2F0E2)
-val WarningGold = Color(0xFFB56E00)
+val WarningGold = Color(0xFF8C5300)
 val WarningGoldContainer = Color(0xFFFDF0D5)
+
+// Dark-theme-aware semantic status surfaces and dark hero banners
+@Composable
+fun positiveContainerColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF123B2B)
+    else PositiveEmeraldContainer
+
+@Composable
+fun positiveContentColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF7CE2B2)
+    else PositiveEmerald
+
+@Composable
+fun warningContainerColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF3D2E0A)
+    else WarningGoldContainer
+
+@Composable
+fun warningContentColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFFF5C96B)
+    else Color(0xFF7A4900)
+
+@Composable
+fun slateBannerContainerColor(): Color =
+    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF183642)
+    else ScoutSlateTertiary
+
+@Composable
+fun slateBannerContentColor(): Color = Color.White

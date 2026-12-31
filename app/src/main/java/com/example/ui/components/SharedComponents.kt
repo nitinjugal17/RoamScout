@@ -34,12 +34,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
@@ -48,6 +52,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LocationSearching
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Place
@@ -116,6 +121,10 @@ import com.example.data.model.SummaryEngine
 import com.example.ui.Formatters
 import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.slateBannerContainerColor
+import com.example.ui.theme.slateBannerContentColor
 import java.util.Locale
 
 @Composable
@@ -162,7 +171,7 @@ fun PlacePhotoThumbnail(
     ) {
         Icon(
             imageVector = style.icon,
-            contentDescription = contentDescription,
+            contentDescription = if (imageUrl.isNotBlank() && !loadFailed) null else contentDescription,
             tint = style.color,
             modifier = Modifier.size(26.dp)
         )
@@ -218,6 +227,7 @@ fun AutoSummaryHeroCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -463,7 +473,24 @@ fun PlaceCard(
                     }
                 }
 
-                if (place.shortDescription.isNotBlank()) {
+                val redundantDesc = remember(place.shortDescription, place.subType, place.cuisine, place.dietaryTags) {
+                    val desc = place.shortDescription.trim()
+                    if (desc.isBlank()) true
+                    else {
+                        val stripped = desc
+                            .replace(place.subType, "", ignoreCase = true)
+                            .replace(place.cuisine, "", ignoreCase = true)
+                            .replace(Regex("[·,\\-–—\\s]+"), " ")
+                            .trim()
+                        val remaining = place.dietaryTags.split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .fold(stripped) { acc, tag -> acc.replace(tag, "", ignoreCase = true) }
+                            .replace(Regex("[·,\\-–—\\s]+"), "")
+                        remaining.length < 3
+                    }
+                }
+                if (!redundantDesc) {
                     Text(
                         text = place.shortDescription,
                         style = MaterialTheme.typography.bodySmall,
@@ -480,31 +507,34 @@ fun PlaceCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Signal rating chip
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    // Only show star icon for real Google/user ratings; otherwise label as metadata info score
+                    if (place.ratingSignal > 0f) {
+                        val hasRealRating = place.googleRatingCount > 0 || place.reviewCount > 0
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            shape = RoundedCornerShape(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Star,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (place.googleRatingCount > 0) {
-                                    String.format(Locale.US, "%.1f (%,d)", place.ratingSignal, place.googleRatingCount)
-                                } else {
-                                    String.format(Locale.US, "%.1f", place.ratingSignal)
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (hasRealRating) Icons.Rounded.Star else Icons.Rounded.Info,
+                                    contentDescription = if (hasRealRating) "Rating" else "Details completeness score",
+                                    tint = if (hasRealRating) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        place.googleRatingCount > 0 -> String.format(Locale.US, "%.1f (%,d)", place.ratingSignal, place.googleRatingCount)
+                                        place.reviewCount > 0 -> String.format(Locale.US, "%.1f", place.ratingSignal)
+                                        else -> String.format(Locale.US, "Info %.1f", place.ratingSignal)
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasRealRating) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
 
@@ -525,7 +555,7 @@ fun PlaceCard(
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
-                                    text = "${place.menuCount} menu",
+                                    text = "${place.menuCount} ${if (place.menuCount == 1) "dish" else "dishes"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
@@ -535,7 +565,7 @@ fun PlaceCard(
 
                     if (place.reviewCount > 0) {
                         Surface(
-                            color = PositiveEmeraldContainer,
+                            color = positiveContainerColor(),
                             shape = RoundedCornerShape(8.dp)
                         ) {
                             Row(
@@ -546,13 +576,13 @@ fun PlaceCard(
                                 Icon(
                                     imageVector = Icons.Rounded.RateReview,
                                     contentDescription = null,
-                                    tint = PositiveEmerald,
+                                    tint = positiveContentColor(),
                                     modifier = Modifier.size(12.dp)
                                 )
                                 Text(
-                                    text = "${place.reviewCount} sources",
+                                    text = "${place.reviewCount} ${if (place.reviewCount == 1) "source" else "sources"}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PositiveEmerald
+                                    color = positiveContentColor()
                                 )
                             }
                         }
@@ -669,7 +699,7 @@ fun StatusPill(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(50),
-        color = if (isOffline) MaterialTheme.colorScheme.tertiary else PositiveEmeraldContainer,
+        color = if (isOffline) slateBannerContainerColor() else positiveContainerColor(),
         modifier = modifier
             .heightIn(min = 48.dp)
             .testTag("offline_status_pill")
@@ -682,7 +712,7 @@ fun StatusPill(
             Icon(
                 imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.Rounded.Wifi,
                 contentDescription = if (isOffline) "Offline mode" else "Online",
-                tint = if (isOffline) MaterialTheme.colorScheme.onTertiary else PositiveEmerald,
+                tint = if (isOffline) slateBannerContentColor() else positiveContentColor(),
                 modifier = Modifier.size(16.dp)
             )
             Text(
@@ -692,7 +722,7 @@ fun StatusPill(
                     else -> "Online"
                 },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (isOffline) MaterialTheme.colorScheme.onTertiary else PositiveEmerald
+                color = if (isOffline) slateBannerContentColor() else positiveContentColor()
             )
         }
     }
@@ -711,7 +741,7 @@ fun AreaPickerBottomSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var radiusSlider by remember(prefs.radiusKm) { mutableFloatStateOf(prefs.radiusKm.toFloat()) }
 
     val quickCities = remember {
@@ -731,9 +761,10 @@ fun AreaPickerBottomSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
                 .widthIn(max = 640.dp)
+                .fillMaxWidth()
                 .align(Alignment.CenterHorizontally)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
@@ -762,7 +793,10 @@ fun AreaPickerBottomSheet(
                     if (isSearching) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
+                        IconButton(onClick = {
+                            query = ""
+                            onSearch("")
+                        }) {
                             Icon(Icons.Rounded.Close, contentDescription = "Clear search")
                         }
                     }
@@ -820,8 +854,8 @@ fun AreaPickerBottomSheet(
 
             if (suggestions.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
-                LazyColumn(modifier = Modifier.heightIn(max = 200.dp)) {
-                    items(suggestions) { item ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    suggestions.forEach { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -918,13 +952,15 @@ fun WelcomeOnboardingDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .safeDrawingPadding()
+                .imePadding()
                 .padding(16.dp),
             contentAlignment = Alignment.Center
         ) {
             Card(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 560.dp),
+                    .widthIn(max = 560.dp)
+                    .fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
@@ -936,8 +972,8 @@ fun WelcomeOnboardingDialog(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(min = 120.dp, max = 180.dp)
-                            .aspectRatio(16f / 7f)
+                            .height(164.dp)
+                            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                     ) {
                         GuardedDrawableImage(
                             drawableRes = R.drawable.img_hero_atlas,
@@ -1121,10 +1157,15 @@ fun SandboxBrowserDialog(
     title: String,
     stealthProfile: StealthProfile,
     isolateCookies: Boolean,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    extractionJs: String? = null,
+    onExtractPage: ((currentUrl: String, rawJson: String) -> Unit)? = null
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var isLoading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var currentUrl by remember { mutableStateOf(url) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1133,7 +1174,8 @@ fun SandboxBrowserDialog(
         Surface(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = 24.dp),
+                .safeDrawingPadding()
+                .imePadding(),
             shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             color = MaterialTheme.colorScheme.surface
         ) {
@@ -1144,7 +1186,7 @@ fun SandboxBrowserDialog(
                         .background(MaterialTheme.colorScheme.tertiary)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1162,6 +1204,38 @@ fun SandboxBrowserDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+                    if (onExtractPage != null && !extractionJs.isNullOrBlank()) {
+                        FilledTonalButton(
+                            onClick = {
+                                val wv = webViewRef ?: return@FilledTonalButton
+                                wv.evaluateJavascript(extractionJs) { rawJson ->
+                                    if (!rawJson.isNullOrBlank() && rawJson != "null") {
+                                        onExtractPage(currentUrl, rawJson)
+                                    }
+                                }
+                            },
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("sandbox_extract_save_button")
+                        ) {
+                            Text("Save Details", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    IconButton(onClick = {
+                        runCatching {
+                            val ext = android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(currentUrl)
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(ext)
+                        }
+                    }) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Open in browser",
+                            tint = MaterialTheme.colorScheme.onTertiary
+                        )
+                    }
                     IconButton(onClick = onDismiss) {
                         Icon(
                             Icons.Rounded.Close,
@@ -1173,14 +1247,25 @@ fun SandboxBrowserDialog(
                 AnimatedVisibility(visible = isLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-                var webViewRef by remember { mutableStateOf<WebView?>(null) }
+                if (loadError != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Could not load page: $loadError",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                }
                 DisposableEffect(Unit) {
                     onDispose {
                         webViewRef?.apply {
                             stopLoading()
-                            if (isolateCookies) {
-                                CookieManager.getInstance().removeAllCookies(null)
-                            }
+                            clearHistory()
+                            clearFormData()
                             clearCache(true)
                             destroy()
                         }
@@ -1190,8 +1275,9 @@ fun SandboxBrowserDialog(
                     factory = { ctx ->
                         WebView(ctx).apply {
                             webViewRef = this
-                            if (isolateCookies) {
-                                CookieManager.getInstance().setAcceptCookie(false)
+                            // Isolate third-party cookies for this WebView only without clearing global app cookies
+                            runCatching {
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isolateCookies)
                             }
                             settings.apply {
                                 javaScriptEnabled = true
@@ -1211,9 +1297,30 @@ fun SandboxBrowserDialog(
                                     return scheme != "https" && scheme != "http"
                                 }
 
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: android.webkit.SslErrorHandler?,
+                                    error: android.net.http.SslError?
+                                ) {
+                                    handler?.cancel()
+                                    isLoading = false
+                                    loadError = "TLS certificate error (${error?.primaryError ?: -1})"
+                                }
+
                                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                                     isLoading = false
                                     if (!loadedUrl.isNullOrBlank()) currentUrl = loadedUrl
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: android.webkit.WebResourceRequest?,
+                                    error: android.webkit.WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        isLoading = false
+                                        loadError = error?.description?.toString() ?: "Connection error"
+                                    }
                                 }
                             }
                             val safeUrl = url.trim()
@@ -1221,6 +1328,7 @@ fun SandboxBrowserDialog(
                                 loadUrl(safeUrl)
                             } else {
                                 isLoading = false
+                                loadError = "Unsupported URL scheme"
                             }
                         }
                     },

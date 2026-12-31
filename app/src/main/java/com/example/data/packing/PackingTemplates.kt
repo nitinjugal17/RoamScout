@@ -174,11 +174,24 @@ object PackingCatalog {
         existingItems: List<PackingItemEntity>,
         hasOfflineMapCached: Boolean
     ): List<SmartSuggestion> {
-        val existingNames = existingItems.map { it.name.lowercase() }.toSet()
+        val existingNames = existingItems.map { it.name.lowercase(java.util.Locale.ROOT) }
         val suggestions = mutableListOf<SmartSuggestion>()
 
         fun addIfMissing(category: String, name: String, qty: Int = 1, reason: String, essential: Boolean = false) {
-            if (existingNames.none { it.contains(name.lowercase().take(12)) }) {
+            val targetTokens = name.lowercase(java.util.Locale.ROOT)
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 4 }
+                .toSet()
+            val alreadyPresent = existingNames.any { existing ->
+                val exLower = existing.trim()
+                if (exLower == name.lowercase(java.util.Locale.ROOT)) return@any true
+                if (targetTokens.size < 2) exLower.contains(name.lowercase(java.util.Locale.ROOT))
+                else {
+                    val existingTokens = exLower.split(Regex("[^\\p{L}\\p{N}]+")).toSet()
+                    targetTokens.count { it in existingTokens } >= minOf(2, targetTokens.size)
+                }
+            }
+            if (!alreadyPresent) {
                 suggestions.add(SmartSuggestion(category, name, qty, reason, essential))
             }
         }
@@ -199,7 +212,7 @@ object PackingCatalog {
             addIfMissing("Misc", "Packable laundry bag & detergent sheets", 1, "Multi-day trip ($dayCount days)")
         }
         if (!hasOfflineMapCached) {
-            addIfMissing("Documents", "Download offline map tiles in Map tab", 1, "No offline area cached yet", true)
+            addIfMissing("Documents", "Save area details in Map tab", 1, "No offline area cached yet", true)
         }
         addIfMissing("Tech & Gear", "Spare charging cable", 1, "Backup for travel days")
         addIfMissing("Daypack & Dining", "Refillable water bottle", 1, "Stay hydrated exploring", true)

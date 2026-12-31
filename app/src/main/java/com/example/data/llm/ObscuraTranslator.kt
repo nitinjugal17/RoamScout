@@ -43,7 +43,19 @@ class ObscuraTranslator(
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 ) {
-    private val cache = ConcurrentHashMap<String, String>()
+    // Bounded LRU translation cache so memory stays small across long trips
+    private val maxCacheEntries = 500
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<String, String>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > maxCacheEntries
+        }
+    }
+    @Volatile
+    private var webTranslateCooldownUntilMs = 0L
+
+    private fun cacheGet(key: String): String? = synchronized(cacheLock) { cache[key] }
+    private fun cachePut(key: String, value: String) = synchronized(cacheLock) { cache[key] = value }
 
     fun detectLanguage(sample: String): String? {
         val text = sample.trim()
@@ -145,20 +157,31 @@ class ObscuraTranslator(
         val tgtName = AppLanguageCatalog.displayNameFor(targetLang)
         var engineUsed = "none"
         var translatedCount = 0
+        var remoteCallsLeft = 16 // bound per-page HTTP translation latency & preserve quota
 
-        suspend fun tx(input: String, maxChars: Int = 450): String {
-            val clean = input.trim().take(maxChars)
+        suspend fun tx(input: String, maxChars: Int = 450, preserveTail: Boolean = false): String {
+            val cleanFull = input.trim()
+            val clean = cleanFull.take(maxChars)
             if (clean.length < 2) return input
+            val cacheKey = "$detected->$targetLang:$clean"
+            val isCached = cacheGet(cacheKey) != null
+            if (!isCached && !llmEngine.status.value.isLoaded) {
+                if (remoteCallsLeft <= 0) return input
+                remoteCallsLeft--
+            }
             val (out, engine) = translateTextWithEngine(clean, detected, targetLang, srcName, tgtName, isOffline)
             if (out != clean && engine != "none") {
                 engineUsed = engine
                 translatedCount++
+                return if (preserveTail && cleanFull.length > maxChars) {
+                    "$out\n\n${cleanFull.substring(maxChars).trimStart()}"
+                } else out
             }
-            return out
+            return input
         }
 
         val newTitle = if (page.title.isNotBlank()) tx(page.title, 180) else page.title
-        val newBody = if (page.bodyText.isNotBlank()) tx(page.bodyText, 480) else page.bodyText
+        val newBody = if (page.bodyText.isNotBlank()) tx(page.bodyText, 480, preserveTail = true) else page.bodyText
 
         val newMenus = page.menuItems.map { item ->
             val translatedName = tx(item.name, 120)
@@ -168,8 +191,8 @@ class ObscuraTranslator(
 
         val badge = "${detected.uppercase(Locale.US)}→${targetLang.uppercase(Locale.US)}"
         val newReviews = page.reviews.map { rev ->
-            val translatedText = tx(rev.text, 450)
-            val changed = translatedText != rev.text.trim().take(450)
+            val translatedText = tx(rev.text, 450, preserveTail = true)
+            val changed = translatedText != rev.text.trim()
             rev.copy(
                 text = translatedText,
                 sourceName = if (changed && !rev.sourceName.contains("→")) "${rev.sourceName} ($badge)" else rev.sourceName
@@ -227,20 +250,20 @@ class ObscuraTranslator(
         isOffline: Boolean
     ): Pair<String, String> {
         val cacheKey = "$sourceCode->$targetCode:$text"
-        cache[cacheKey]?.let { return it to "cache" }
+        cacheGet(cacheKey)?.let { return it to "cache" }
 
         // 1. Prefer private on-device MediaPipe LLM if loaded
         val llmResult = llmEngine.translateText(text, sourceName, targetName)
         if (!llmResult.isNullOrBlank()) {
-            cache[cacheKey] = llmResult
+            cachePut(cacheKey, llmResult)
             return llmResult to "Local LLM"
         }
 
-        // 2. Fallback to HTTPS MyMemory translation when online
-        if (!isOffline) {
+        // 2. Fallback to HTTPS MyMemory translation when online & not in quota cooldown
+        if (!isOffline && System.currentTimeMillis() >= webTranslateCooldownUntilMs) {
             val webResult = translateViaMyMemory(text, sourceCode, targetCode)
             if (!webResult.isNullOrBlank()) {
-                cache[cacheKey] = webResult
+                cachePut(cacheKey, webResult)
                 return webResult to "Online Translate"
             }
         }
@@ -253,27 +276,46 @@ class ObscuraTranslator(
         sourceCode: String,
         targetCode: String
     ): String? = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val encodedText = URLEncoder.encode(text.take(450), "UTF-8")
             val langPair = URLEncoder.encode("$sourceCode|$targetCode", "UTF-8")
             val url = "https://api.mymemory.translated.net/get?q=$encodedText&langpair=$langPair"
-            val req = Request.Builder().url(url).get().build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", com.example.data.remote.OverpassNominatimClient.USER_AGENT)
+                .get()
+                .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
+                if (resp.code == 429 || resp.code == 403) {
+                    webTranslateCooldownUntilMs = System.currentTimeMillis() + 5L * 60L * 1000L
+                    return@withContext null
+                }
+                if (!resp.isSuccessful) return@withContext null
                 val body = resp.body?.string().orEmpty()
                 val json = JSONObject(body)
-                if (json.optBoolean("quotaFinished", false)) return@runCatching null
-                val translated = json.optJSONObject("responseData")
+                if (json.optBoolean("quotaFinished", false)) {
+                    webTranslateCooldownUntilMs = System.currentTimeMillis() + 15L * 60L * 1000L
+                    return@withContext null
+                }
+                val rawTranslated = json.optJSONObject("responseData")
                     ?.optString("translatedText")
                     ?.trim()
                     .orEmpty()
+                val translated = com.example.data.remote.MenuAndReviewEnricher.decodeHtmlEntities(rawTranslated)
                 if (translated.isBlank() || translated.startsWith("MYMEMORY WARNING", ignoreCase = true)) {
+                    if (translated.startsWith("MYMEMORY WARNING", ignoreCase = true)) {
+                        webTranslateCooldownUntilMs = System.currentTimeMillis() + 15L * 60L * 1000L
+                    }
                     null
                 } else {
                     translated
                 }
             }
-        }.getOrNull()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private companion object {

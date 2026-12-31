@@ -1,11 +1,15 @@
 package com.example.data.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
+import androidx.core.content.ContextCompat
+import com.example.data.model.AppLanguageCatalog
 import com.example.data.model.NominatimSuggestion
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -40,18 +44,25 @@ class LocationHelper(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun getRecentLocation(approximateOnly: Boolean): SimpleLocation? {
+        val hasFine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+
         val fused = runCatching { LocationServices.getFusedLocationProviderClient(context) }.getOrNull()
 
         if (fused != null) {
             val last = withTimeoutOrNull(4500L) {
                 suspendCancellableCoroutine<Location?> { cont ->
-                    fused.lastLocation
-                        .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
-                        .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    try {
+                        fused.lastLocation
+                            .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+                            .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    } catch (_: SecurityException) {
+                        if (cont.isActive) cont.resume(null)
+                    }
                 }
             }
-            val isFresh = last != null && (System.currentTimeMillis() - last.time) in 0..300_000L
-            if (isFresh && last != null) {
+            if (last != null && (System.currentTimeMillis() - last.time) in 0..300_000L) {
                 return sanitize(last, approximateOnly, "Fused Cache")
             }
 
@@ -65,9 +76,13 @@ class LocationHelper(private val context: Context) {
             val fresh = withTimeoutOrNull(10000L) {
                 suspendCancellableCoroutine<Location?> { cont ->
                     cont.invokeOnCancellation { cts.cancel() }
-                    fused.getCurrentLocation(priority, cts.token)
-                        .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
-                        .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    try {
+                        fused.getCurrentLocation(priority, cts.token)
+                            .addOnSuccessListener { if (cont.isActive) cont.resume(it) }
+                            .addOnFailureListener { if (cont.isActive) cont.resume(null) }
+                    } catch (_: SecurityException) {
+                        if (cont.isActive) cont.resume(null)
+                    }
                 }
             }
             if (fresh != null) {
@@ -97,7 +112,7 @@ class LocationHelper(private val context: Context) {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (!Geocoder.isPresent()) return@runCatching null
-                val locale = Locale.forLanguageTag(langCode.ifBlank { "en" })
+                val locale = Locale.forLanguageTag(AppLanguageCatalog.resolveCode(langCode))
                 val geocoder = Geocoder(context, locale)
                 val list = geocoder.getFromLocation(lat, lon, 1)
                 val addr = list?.firstOrNull() ?: return@runCatching null
@@ -118,7 +133,7 @@ class LocationHelper(private val context: Context) {
         withContext(Dispatchers.IO) {
             runCatching {
                 if (!Geocoder.isPresent()) return@runCatching emptyList()
-                val locale = Locale.forLanguageTag(langCode.ifBlank { "en" })
+                val locale = Locale.forLanguageTag(AppLanguageCatalog.resolveCode(langCode))
                 val geocoder = Geocoder(context, locale)
                 val list = geocoder.getFromLocationName(query.trim(), 6).orEmpty()
                 list.mapNotNull { addr ->

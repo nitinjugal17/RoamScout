@@ -75,7 +75,7 @@ fun GoogleMapsEmbedView(
     var reloadNonce by remember { mutableIntStateOf(0) }
 
     val safeZoom = zoom.coerceIn(4, 20)
-    val safeLang = langCode.ifBlank { "en" }
+    val safeLang = com.example.data.model.AppLanguageCatalog.resolveCode(langCode)
     val safeType = if (mapTypeParam in setOf("m", "k", "h", "p")) mapTypeParam else "m"
 
     val iframeSrc = remember(centerLat, centerLon, queryLabel, safeZoom, safeLang, safeType) {

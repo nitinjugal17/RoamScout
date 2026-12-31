@@ -85,8 +85,9 @@ object OsmTileCacheHelper {
         onProgress: (done: Int, total: Int) -> Unit,
         onComplete: (errors: Int) -> Unit
     ) {
-        // Offline map tiles are now managed natively in the Google Maps app (local account).
-        onProgress(1, 1)
+        // Place data, menus, reviews, and summaries are cached in Room.
+        // Interactive map tiles are managed natively in the Google Maps app.
+        onProgress(0, 0)
         onComplete(0)
     }
 }

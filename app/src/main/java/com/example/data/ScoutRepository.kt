@@ -2,7 +2,12 @@ package com.example.data
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
+import com.example.data.expense.BulkExpensePatch
 import com.example.data.expense.ExpenseCatalog
+import com.example.data.expense.ExpenseEmailComposer
+import com.example.data.expense.ExpenseEmailDraft
+import com.example.data.expense.ExpenseSettlementEngine
 import com.example.data.llm.LocalLlmEngine
 import com.example.data.llm.ObscuraTranslator
 import com.example.data.local.AppDatabase
@@ -17,17 +22,22 @@ import com.example.data.local.PreferencesRepository
 import com.example.data.local.ReviewSnippetEntity
 import com.example.data.local.ScoutLogEntity
 import com.example.data.local.SummaryEntity
+import com.example.data.local.TollCheckpointEntity
+import com.example.data.local.TollCrossingEventEntity
 import com.example.data.local.TourMomentEntity
 import com.example.data.local.TourPointEntity
 import com.example.data.local.TourSessionEntity
 import com.example.data.local.TravelNoteEntity
 import com.example.data.local.TripEntity
+import com.example.data.local.TripMemberEntity
 import com.example.data.local.WeatherForecastEntity
+import com.example.data.toll.VehicleClass
 import com.example.data.tour.LocalMediaExporter
 import com.example.data.tour.TripStoryGenerator
 import com.example.data.packing.PackingCatalog
 import com.example.data.packing.PackingTemplate
 import com.example.data.reminder.ItineraryReminderScheduler
+import com.example.data.model.AppLanguageCatalog
 import com.example.data.model.AppPreferences
 import com.example.data.model.AreaCacheStatus
 import com.example.data.model.ExportedPlace
@@ -123,6 +133,9 @@ class ScoutRepository(
     }
 
     fun observeExpenses(tripId: Long): Flow<List<ExpenseEntity>> = db.expenseDao().observeForTrip(tripId)
+    fun observeTripMembers(tripId: Long): Flow<List<TripMemberEntity>> = db.tripMemberDao().observeForTrip(tripId)
+    fun observeTollCheckpoints(tripId: Long): Flow<List<TollCheckpointEntity>> = db.tollDao().observeCheckpointsForTrip(tripId)
+    fun observeTollCrossings(tripId: Long): Flow<List<TollCrossingEventEntity>> = db.tollDao().observeCrossingsForTrip(tripId)
     fun observeTravelNotes(tripId: Long): Flow<List<TravelNoteEntity>> = db.travelNoteDao().observeForTrip(tripId)
     fun observeWeatherForecast(lat: Double, lon: Double): Flow<List<WeatherForecastEntity>> =
         db.weatherForecastDao().observeForArea(WeatherClient.makeWeatherAreaKey(lat, lon))
@@ -141,6 +154,15 @@ class ScoutRepository(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    fun refreshConnectivity() {
+        networkMonitor.refresh()
+    }
+
+    private fun isEffectivelyOfflineNow(prefs: AppPreferences): Boolean {
+        networkMonitor.refresh()
+        return prefs.offlineMode || !networkMonitor.currentConnectivity().isConnected
+    }
+
     fun clearError() {
         _lastError.value = null
     }
@@ -148,10 +170,15 @@ class ScoutRepository(
     fun observePlace(placeId: String): Flow<PlaceEntity?> = db.placeDao().observePlaceById(placeId)
     fun observeMenus(placeId: String): Flow<List<MenuItemEntity>> = db.menuDao().observeMenuForPlace(placeId)
     fun observeReviews(placeId: String): Flow<List<ReviewSnippetEntity>> = db.reviewDao().observeReviewsForPlace(placeId)
+    fun observeLogsForPlace(placeName: String): Flow<List<ScoutLogEntity>> =
+        if (placeName.isBlank()) kotlinx.coroutines.flow.flowOf(emptyList())
+        else db.scoutLogDao().observeRecentLogsForTarget(placeName)
     fun observeSummary(scopeKey: String): Flow<SummaryEntity?> = db.summaryDao().observeSummary(scopeKey)
     fun observeItineraryForTrip(tripId: Long): Flow<List<ItineraryItemEntity>> = db.itineraryDao().observeItemsForTrip(tripId)
     fun observeItineraryForPlace(placeId: String): Flow<List<ItineraryItemEntity>> = db.itineraryDao().observeItemsForPlace(placeId)
     fun observePackingItems(tripId: Long): Flow<List<PackingItemEntity>> = db.packingDao().observeForTrip(tripId)
+
+    private val logInsertCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     suspend fun log(
         stage: LogStage,
@@ -171,6 +198,9 @@ class ScoutRepository(
                 bytesParsed = bytesParsed
             )
         )
+        if (logInsertCount.incrementAndGet() % 25 == 0) {
+            db.scoutLogDao().pruneOldLogs()
+        }
     }
 
     suspend fun toggleSaved(placeId: String, saved: Boolean) {
@@ -186,9 +216,9 @@ class ScoutRepository(
 
     suspend fun reverseGeocodeLabel(lat: Double, lon: Double, langCode: String? = null): String {
         val prefs = prefsRepo.preferencesFlow.first()
-        val lang = (langCode ?: prefs.baseLanguageCode).ifBlank { "en" }
+        val lang = AppLanguageCatalog.resolveCode(langCode ?: prefs.baseLanguageCode)
         val fallback = String.format(Locale.US, "%.3f, %.3f", lat, lon)
-        if (!networkStatus.value.effectiveOffline) {
+        if (!isEffectivelyOfflineNow(prefs)) {
             geoClient.reverseGeocode(lat, lon, lang).getOrNull()?.let { resolved ->
                 if (!looksLikeRawCoords(resolved)) return resolved
             }
@@ -201,16 +231,17 @@ class ScoutRepository(
 
     suspend fun searchAreas(query: String): Result<List<NominatimSuggestion>> {
         val prefs = prefsRepo.preferencesFlow.first()
-        if (networkStatus.value.effectiveOffline) {
-            val localMatches = locationHelper.searchAreaAndroid(query, prefs.baseLanguageCode)
+        val resolvedLang = AppLanguageCatalog.resolveCode(prefs.baseLanguageCode)
+        if (isEffectivelyOfflineNow(prefs)) {
+            val localMatches = locationHelper.searchAreaAndroid(query, resolvedLang)
             return if (localMatches.isNotEmpty()) Result.success(localMatches)
             else Result.failure(IllegalStateException("Offline mode is active. Disable offline mode to search new cities."))
         }
-        val nominatimRes = geoClient.searchArea(query, prefs.baseLanguageCode)
+        val nominatimRes = geoClient.searchArea(query, resolvedLang)
         val list = nominatimRes.getOrNull().orEmpty()
         if (list.isNotEmpty()) return Result.success(list)
         // Fallback to Android Geocoder when Nominatim rate-limits or returns empty
-        val androidRes = locationHelper.searchAreaAndroid(query, prefs.baseLanguageCode)
+        val androidRes = locationHelper.searchAreaAndroid(query, resolvedLang)
         return if (androidRes.isNotEmpty()) {
             Result.success(androidRes)
         } else {
@@ -280,7 +311,7 @@ class ScoutRepository(
         }
         val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
 
-        if (networkStatus.value.effectiveOffline) {
+        if (isEffectivelyOfflineNow(prefs)) {
             regenerateAreaSummary(areaKey, prefs)
             _lastError.value = "Offline — displaying cached places & summaries for ${prefs.centerLabel}."
             log(LogStage.CACHE, LogStatus.INFO, prefs.centerLabel, "Served cached places while offline")
@@ -294,7 +325,9 @@ class ScoutRepository(
             completedJobs = 0,
             totalJobs = if (deepScoutAfter) 12 else 3
         )
+        try {
 
+        val resolvedLang = AppLanguageCatalog.resolveCode(prefs.baseLanguageCode)
         val osmDeferred = async(Dispatchers.IO) {
             geoClient.discoverNearbyPlaces(
                 centerLat = prefs.centerLat,
@@ -312,7 +345,7 @@ class ScoutRepository(
                 centerLon = prefs.centerLon,
                 radiusKm = prefs.radiusKm,
                 areaKey = areaKey,
-                langCode = prefs.baseLanguageCode,
+                langCode = resolvedLang,
                 foodSpecs = prefs.activeFoodSpecs
             )
         }
@@ -334,7 +367,7 @@ class ScoutRepository(
                 centerLon = prefs.centerLon,
                 radiusKm = prefs.radiusKm,
                 areaKey = areaKey,
-                langCode = prefs.baseLanguageCode
+                langCode = resolvedLang
             ).getOrDefault(emptyList())
         } else emptyList()
 
@@ -381,9 +414,32 @@ class ScoutRepository(
         }.sortedBy { it.distanceKm }
 
         if (discovered.isNotEmpty()) {
-            val existingSavedIds = db.placeDao().getSavedPlacesSnapshot().map { it.id }.toSet()
-            val merged = discovered.map { p ->
-                if (p.id in existingSavedIds) p.copy(isSaved = true) else p
+            // Merge with existing rows to preserve saved status, cached menus/reviews counts, photos, and Google ratings
+            val existingById = db.placeDao().getAllPlacesSnapshot().associateBy { it.id }
+            val merged = discovered.map { incoming ->
+                val prev = existingById[incoming.id]
+                if (prev == null) incoming
+                else incoming.copy(
+                    isSaved = prev.isSaved,
+                    menuCount = prev.menuCount,
+                    reviewCount = maxOf(prev.reviewCount, incoming.reviewCount),
+                    ratingSignal = when {
+                        incoming.googleRatingCount > 0 -> incoming.ratingSignal
+                        prev.googleRatingCount > 0 -> prev.ratingSignal
+                        prev.reviewCount > 0 && prev.ratingSignal > 0f -> prev.ratingSignal
+                        else -> incoming.ratingSignal
+                    },
+                    googleRatingCount = maxOf(prev.googleRatingCount, incoming.googleRatingCount),
+                    googleMapsUri = incoming.googleMapsUri.ifBlank { prev.googleMapsUri },
+                    priceLevel = incoming.priceLevel.ifBlank { prev.priceLevel },
+                    imageUrl = prev.imageUrl.ifBlank { incoming.imageUrl },
+                    menuUrl = incoming.menuUrl.ifBlank { prev.menuUrl },
+                    website = incoming.website.ifBlank { prev.website },
+                    openingHours = incoming.openingHours.ifBlank { prev.openingHours },
+                    phone = incoming.phone.ifBlank { prev.phone },
+                    address = incoming.address.ifBlank { prev.address },
+                    shortDescription = if (prev.reviewCount > 0 && prev.shortDescription.isNotBlank()) prev.shortDescription else incoming.shortDescription
+                )
             }
             db.placeDao().upsertPlaces(merged)
 
@@ -393,12 +449,15 @@ class ScoutRepository(
                 .map { it.wikipediaTitle }
                 .distinct()
             if (wikiTitlesMissingImg.isNotEmpty()) {
-                val imgMap = geoClient.fetchBatchWikipediaImages(wikiTitlesMissingImg)
+                val imgMap = geoClient.fetchBatchWikipediaImages(wikiTitlesMissingImg, resolvedLang)
                 if (imgMap.isNotEmpty()) {
                     merged.forEach { p ->
                         if (p.imageUrl.isBlank() && p.wikipediaTitle.isNotBlank()) {
-                            val resolved = imgMap[p.wikipediaTitle]
-                                ?: imgMap[p.wikipediaTitle.substringAfter(":").replace('_', ' ')]
+                            val normFull = MenuAndReviewEnricher.normalizePlaceName(p.wikipediaTitle)
+                            val normClean = MenuAndReviewEnricher.normalizePlaceName(
+                                p.wikipediaTitle.substringAfter(":").replace('_', ' ')
+                            )
+                            val resolved = imgMap[normClean] ?: imgMap[normFull]
                             if (!resolved.isNullOrBlank()) {
                                 db.placeDao().updatePlaceImage(p.id, resolved)
                             }
@@ -407,7 +466,7 @@ class ScoutRepository(
                 }
             }
 
-            // Attach Google Reviews directly to matched/saved placeIds
+            // Attach Google Reviews directly to matched/saved placeIds inside a transaction
             if (googleReviews.isNotEmpty()) {
                 val placeIdByGoogleId = googlePlaces.associate { gp ->
                     gp.id to (combinedByName[MenuAndReviewEnricher.normalizePlaceName(gp.name)]?.id ?: gp.id)
@@ -415,10 +474,13 @@ class ScoutRepository(
                 val remapped = googleReviews.map { r ->
                     r.copy(placeId = placeIdByGoogleId[r.placeId] ?: r.placeId)
                 }
-                remapped.map { it.placeId }.distinct().forEach { pid ->
-                    db.reviewDao().clearForSourceType(pid, "GOOGLE")
+                val dedupedGoogle = MenuAndReviewEnricher.deduplicateReviews(remapped)
+                db.withTransaction {
+                    dedupedGoogle.map { it.placeId }.distinct().forEach { pid ->
+                        db.reviewDao().clearForSourceType(pid, "GOOGLE")
+                    }
+                    db.reviewDao().insertAll(dedupedGoogle)
                 }
-                db.reviewDao().insertAll(MenuAndReviewEnricher.deduplicateReviews(remapped))
             }
 
             val sourcesLabel = buildList {
@@ -452,6 +514,27 @@ class ScoutRepository(
                 runDeepScout(merged)
             } else {
                 _scoutProgress.value = ScoutProgress(isScanning = false, placesFound = merged.size)
+                // Automatically enrich priority venues (official websites / Wikipedia links) in the background
+                // so newly discovered areas surface real photos, descriptions, hotel facts & menus right away.
+                val candidateIds = merged
+                    .sortedWith(
+                        compareByDescending<PlaceEntity> { it.menuUrl.isNotBlank() || it.website.isNotBlank() }
+                            .thenByDescending { it.wikipediaTitle.isNotBlank() }
+                            .thenBy { it.distanceKm }
+                    )
+                    .filter { it.menuUrl.isNotBlank() || it.website.isNotBlank() || it.wikipediaTitle.isNotBlank() }
+                    .take(6)
+                    .map { it.id }
+                if (candidateIds.isNotEmpty()) {
+                    scope.launch {
+                        if (!_scoutProgress.value.isScanning) {
+                            val freshTargets = candidateIds.mapNotNull { db.placeDao().getPlaceById(it) }
+                            if (freshTargets.isNotEmpty()) {
+                                runDeepScout(freshTargets)
+                            }
+                        }
+                    }
+                }
             }
             Result.success(merged.size)
         } else {
@@ -464,11 +547,16 @@ class ScoutRepository(
             regenerateAreaSummary(areaKey, prefs)
             Result.failure(IOException(errMsg))
         }
+        } finally {
+            if (_scoutProgress.value.isScanning) {
+                _scoutProgress.update { it.copy(isScanning = false) }
+            }
+        }
     }
 
     suspend fun runDeepScout(targetPlaces: List<PlaceEntity>? = null) = coroutineScope {
         val prefs = prefsRepo.preferencesFlow.first()
-        if (networkStatus.value.effectiveOffline) {
+        if (isEffectivelyOfflineNow(prefs)) {
             _lastError.value = "Connect to the internet or turn off Offline Mode to run Obscura extraction."
             return@coroutineScope
         }
@@ -507,56 +595,111 @@ class ScoutRepository(
             placesFound = all.size
         )
 
-        queue.map { place ->
-            async(Dispatchers.IO) {
-                sem.withPermit {
-                    val (mCount, rCount) = scoutSinglePlaceInternal(place, prefs, specs)
-                    synchronized(this@ScoutRepository) {
-                        done += 1
-                        menusAdded += mCount
-                        reviewsAdded += rCount
-                        _scoutProgress.update {
-                            it.copy(
-                                completedJobs = done,
-                                menusExtracted = menusAdded,
-                                reviewsCollated = reviewsAdded,
-                                currentUrl = place.website.ifBlank { place.wikipediaTitle.ifBlank { place.name } },
-                                activeTask = "Scouted ${place.name} ($done/${queue.size})"
-                            )
+        try {
+            queue.map { place ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        val (mCount, rCount) = scoutSinglePlaceInternal(place, prefs, specs)
+                        synchronized(this@ScoutRepository) {
+                            done += 1
+                            menusAdded += mCount
+                            reviewsAdded += rCount
+                            _scoutProgress.update {
+                                it.copy(
+                                    completedJobs = done,
+                                    menusExtracted = menusAdded,
+                                    reviewsCollated = reviewsAdded,
+                                    currentUrl = place.website.ifBlank { place.wikipediaTitle.ifBlank { place.name } },
+                                    activeTask = "Scouted ${place.name} ($done/${queue.size})"
+                                )
+                            }
                         }
                     }
                 }
-            }
-        }.awaitAll()
+            }.awaitAll()
 
-        val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
-        regenerateAreaSummary(areaKey, prefs)
-        _scoutProgress.value = ScoutProgress(
-            isScanning = false,
-            activeTask = "Completed",
-            completedJobs = queue.size,
-            totalJobs = queue.size,
-            placesFound = all.size,
-            menusExtracted = menusAdded,
-            reviewsCollated = reviewsAdded
-        )
+            val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
+            regenerateAreaSummary(areaKey, prefs)
+            _scoutProgress.value = ScoutProgress(
+                isScanning = false,
+                activeTask = "Completed",
+                completedJobs = queue.size,
+                totalJobs = queue.size,
+                placesFound = all.size,
+                menusExtracted = menusAdded,
+                reviewsCollated = reviewsAdded
+            )
+        } finally {
+            if (_scoutProgress.value.isScanning) {
+                _scoutProgress.update { it.copy(isScanning = false) }
+            }
+        }
+    }
+
+    suspend fun updatePlaceWebsiteAndScout(placeId: String, rawUrl: String): Result<String> {
+        val place = db.placeDao().getPlaceById(placeId)
+            ?: return Result.failure(IllegalStateException("Place not found"))
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter a valid website URL (e.g., https://example.com)"))
+        }
+        val candidate = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+        val uri = runCatching { java.net.URI(candidate) }.getOrNull()
+        val scheme = uri?.scheme?.lowercase(Locale.US).orEmpty()
+        val host = uri?.host.orEmpty()
+        if (scheme !in setOf("https", "http") || host.isBlank() || !host.contains(".")) {
+            return Result.failure(IllegalArgumentException("Please enter a valid http:// or https:// website URL"))
+        }
+        db.placeDao().updatePlaceWebsite(placeId, candidate)
+        log(LogStage.DISCOVERY, LogStatus.INFO, place.name, "Saved website URL: $host")
+        return scoutSinglePlace(placeId)
     }
 
     suspend fun scoutSinglePlace(placeId: String): Result<String> {
         val place = db.placeDao().getPlaceById(placeId)
             ?: return Result.failure(IllegalStateException("Place not found"))
         val prefs = prefsRepo.preferencesFlow.first()
-        if (networkStatus.value.effectiveOffline) {
+        if (isEffectivelyOfflineNow(prefs)) {
             return Result.failure(IllegalStateException("Offline mode active — showing cached reviews & menus."))
         }
         val specs = buildSet {
             addAll(prefs.activeFoodSpecs)
             if (prefs.customFoodKeyword.isNotBlank()) add(prefs.customFoodKeyword)
         }
-        val (menus, reviews) = scoutSinglePlaceInternal(place, prefs, specs)
-        val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
-        regenerateAreaSummary(areaKey, prefs)
-        return Result.success("Extracted $menus menu items and $reviews reviews/snippets")
+        val ownsProgress = !_scoutProgress.value.isScanning
+        if (ownsProgress) {
+            _scoutProgress.value = ScoutProgress(
+                isScanning = true,
+                activeTask = "Obscura scouting ${place.name}...",
+                completedJobs = 0,
+                totalJobs = 1,
+                currentUrl = place.website.ifBlank { place.wikipediaTitle.ifBlank { place.name } }
+            )
+        }
+        return try {
+            val (menus, reviews) = scoutSinglePlaceInternal(place, prefs, specs)
+            val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
+            regenerateAreaSummary(areaKey, prefs)
+            if (ownsProgress) {
+                _scoutProgress.value = ScoutProgress(
+                    isScanning = false,
+                    activeTask = "Completed ${place.name}",
+                    completedJobs = 1,
+                    totalJobs = 1,
+                    menusExtracted = menus,
+                    reviewsCollated = reviews
+                )
+            }
+            Result.success("Extracted $menus menu items and $reviews reviews/snippets")
+        } finally {
+            if (ownsProgress && _scoutProgress.value.isScanning) {
+                _scoutProgress.update { it.copy(isScanning = false, activeTask = "") }
+            }
+        }
     }
 
     private suspend fun scoutSinglePlaceInternal(
@@ -577,7 +720,7 @@ class ScoutRepository(
         var discoveredHours = place.openingHours
         var discoveredPhone = place.phone
         var discoveredAddress = place.address
-        val isEffectiveOffline = networkStatus.value.effectiveOffline
+        val isEffectiveOffline = isEffectivelyOfflineNow(prefs)
 
         suspend fun processExtractedPage(rawPage: com.example.data.model.ExtractedPageResult): com.example.data.model.ExtractedPageResult {
             val page = if (prefs.autoTranslateObscura) {
@@ -643,8 +786,48 @@ class ScoutRepository(
             return page
         }
 
-        // 1. Official menu URL / website via sandboxed ObscuraRunner (+ follow /menu sub-pages)
-        val primaryUrl = place.menuUrl.ifBlank { place.website }
+        // 0. If website or photo is missing (common for Google Maps / OSM spots), query official Wikidata API (HTTP 200 JSON)
+        val resolvedLang = AppLanguageCatalog.resolveCode(prefs.baseLanguageCode)
+        if (discoveredWebsite.isBlank() || bestImageUrl.isBlank()) {
+            geoClient.fetchWikidataDetails(place.name, place.lat, place.lon, resolvedLang)
+                .onSuccess { wd ->
+                    if (wd != null) {
+                        if (discoveredWebsite.isBlank() && wd.officialWebsite.isNotBlank()) {
+                            discoveredWebsite = wd.officialWebsite
+                            log(LogStage.DISCOVERY, LogStatus.SUCCESS, place.name, "Resolved official website via Wikidata: ${wd.officialWebsite.substringAfter("://").substringBefore('/')}")
+                        }
+                        if (bestImageUrl.isBlank() && wd.imageUrl.isNotBlank()) bestImageUrl = wd.imageUrl
+                        if (wd.description.isNotBlank()) {
+                            collectedReviews.add(
+                                ReviewSnippetEntity(
+                                    placeId = place.id,
+                                    sourceName = "Wikidata",
+                                    sourceUrl = wd.officialWebsite,
+                                    text = "${place.name} — ${wd.description}",
+                                    rating = null,
+                                    sentiment = 0.2f,
+                                    sourceType = "WIKIDATA"
+                                )
+                            )
+                            newReviews++
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    log(LogStage.DISCOVERY, LogStatus.WARNING, place.name, "Wikidata lookup failed: ${err.message?.take(90)}")
+                }
+        }
+
+        // 1. Official menu URL / website via sandboxed ObscuraRunner (+ follow /menu, /dining, /rooms sub-pages)
+        val primaryUrl = place.menuUrl.ifBlank { discoveredWebsite }
+        if (primaryUrl.isBlank()) {
+            log(
+                LogStage.OBSCURA_WEB,
+                LogStatus.INFO,
+                place.name,
+                "No official website listed on map data — add one or open a dining/booking site"
+            )
+        }
         if (primaryUrl.isNotBlank()) {
             val res = obscuraRunner.extractPage(
                 url = primaryUrl,
@@ -655,15 +838,25 @@ class ScoutRepository(
             res.fold(
                 onSuccess = { rawPage ->
                     val page = processExtractedPage(rawPage)
-                    // Follow up to 2 discovered menu sub-page URLs if homepage yielded few menu items
-                    if (collectedMenus.size < 3 && page.menuPageUrls.isNotEmpty()) {
+                    // Extract phone number from structured JSON-LD snippet when OSM/Google didn't list one
+                    if (discoveredPhone.isBlank()) {
+                        val phoneMatch = page.reviews.firstNotNullOfOrNull { rev ->
+                            Regex("""Phone:\s*([+\d][\d\s\-()]{6,22})""").find(rev.text)?.groupValues?.getOrNull(1)?.trim()
+                        }
+                        if (!phoneMatch.isNullOrBlank()) discoveredPhone = phoneMatch
+                    }
+                    // Follow up to 2 discovered menu/dining/rooms sub-pages when primary page lacks full detail
+                    val shouldFollowSubPages = page.menuPageUrls.isNotEmpty() && (
+                        collectedMenus.size < 3 || place.category in setOf("STAY", "TOURIST")
+                    )
+                    if (shouldFollowSubPages) {
                         page.menuPageUrls
                             .filterNot { it == primaryUrl }
                             .take(2)
                             .forEach { menuSubUrl ->
                                 obscuraRunner.extractPage(
                                     url = menuSubUrl,
-                                    sourceName = "Official Menu",
+                                    sourceName = if (place.category == "FOOD") "Official Menu" else "Official Page",
                                     prefs = prefs,
                                     foodSpecs = specs
                                 ).onSuccess { subRaw ->
@@ -712,15 +905,87 @@ class ScoutRepository(
         }
 
         // 2. Wikipedia summary + thumbnail image for tourist landmarks / notable places
-        if (place.wikipediaTitle.isNotBlank() || place.category == "TOURIST" || bestImageUrl.isBlank()) {
-            val title = place.wikipediaTitle.ifBlank { place.name }
+        if (place.wikipediaTitle.isNotBlank() || place.category in setOf("TOURIST", "STAY") || bestImageUrl.isBlank()) {
+            val title = place.wikipediaTitle.substringAfter(":").ifBlank { place.name }
             val start = System.currentTimeMillis()
-            geoClient.fetchWikipediaSummary(title).onSuccess { rawSnippet ->
-                val snippet = normalizeSnippet(rawSnippet)
-                if (bestImageUrl.isBlank() && snippet.imageUrl.isNotBlank()) {
-                    bestImageUrl = snippet.imageUrl
+            geoClient.fetchWikipediaSummary(title, resolvedLang)
+                .onSuccess { rawSnippet ->
+                    val snippet = normalizeSnippet(rawSnippet)
+                    if (bestImageUrl.isBlank() && snippet.imageUrl.isNotBlank()) {
+                        bestImageUrl = snippet.imageUrl
+                    }
+                    if (place.wikipediaTitle.isNotBlank() || MenuAndReviewEnricher.isRelevantToPlace(snippet.text, place.name)) {
+                        collectedReviews.add(
+                            ReviewSnippetEntity(
+                                placeId = place.id,
+                                sourceName = snippet.sourceName,
+                                sourceUrl = snippet.sourceUrl,
+                                text = snippet.text,
+                                rating = snippet.rating,
+                                sentiment = snippet.sentiment,
+                                authorName = snippet.authorName,
+                                relativeTime = snippet.relativeTime,
+                                sourceType = snippet.sourceType.ifBlank { "WIKIPEDIA" }
+                            )
+                        )
+                        newReviews++
+                        log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Added Wikipedia guide context", System.currentTimeMillis() - start)
+                    }
                 }
-                if (place.wikipediaTitle.isNotBlank() || MenuAndReviewEnricher.isRelevantToPlace(snippet.text, place.name)) {
+                .onFailure { err ->
+                    // Fall back to strict title-matched Wikipedia search when exact summary lookup returns 404
+                    val fallback = geoClient.searchWikipediaFallback(place.name, prefs.centerLabel, resolvedLang).getOrNull()
+                    if (fallback != null) {
+                        val snippet = normalizeSnippet(fallback)
+                        collectedReviews.add(
+                            ReviewSnippetEntity(
+                                placeId = place.id,
+                                sourceName = snippet.sourceName,
+                                sourceUrl = snippet.sourceUrl,
+                                text = snippet.text,
+                                rating = snippet.rating,
+                                sentiment = snippet.sentiment,
+                                authorName = snippet.authorName,
+                                relativeTime = snippet.relativeTime,
+                                sourceType = snippet.sourceType.ifBlank { "WIKIPEDIA" }
+                            )
+                        )
+                        newReviews++
+                        log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Added Wikipedia guide context (search fallback)", System.currentTimeMillis() - start)
+                    } else {
+                        log(LogStage.REVIEW, LogStatus.INFO, place.name, "No Wikipedia summary: ${err.message?.take(70)}")
+                    }
+                }
+        }
+
+        // 3. Wikivoyage travel snippet
+        geoClient.fetchWikivoyageSnippet(place.name, prefs.centerLabel)
+            .onSuccess { rawSnippet ->
+                val snippet = normalizeSnippet(rawSnippet)
+                collectedReviews.add(
+                    ReviewSnippetEntity(
+                        placeId = place.id,
+                        sourceName = snippet.sourceName,
+                        sourceUrl = snippet.sourceUrl,
+                        text = snippet.text,
+                        rating = snippet.rating,
+                        sentiment = snippet.sentiment,
+                        authorName = snippet.authorName,
+                        relativeTime = snippet.relativeTime,
+                        sourceType = snippet.sourceType.ifBlank { "WIKIVOYAGE" }
+                    )
+                )
+                newReviews++
+            }
+            .onFailure { err ->
+                log(LogStage.REVIEW, LogStatus.INFO, place.name, "Wikivoyage skipped: ${err.message?.take(70)}")
+            }
+
+        // 4. Community/Reddit review mentions (strictly filtered to this place; surface HTTP 403 honestly)
+        geoClient.fetchRedditOrForumDiscovery(place.name, prefs.centerLabel)
+            .onSuccess { list ->
+                list.forEach { rawSnippet ->
+                    val snippet = normalizeSnippet(rawSnippet)
                     collectedReviews.add(
                         ReviewSnippetEntity(
                             placeId = place.id,
@@ -731,85 +996,68 @@ class ScoutRepository(
                             sentiment = snippet.sentiment,
                             authorName = snippet.authorName,
                             relativeTime = snippet.relativeTime,
-                            sourceType = snippet.sourceType.ifBlank { "WIKIPEDIA" }
+                            sourceType = snippet.sourceType.ifBlank { "REDDIT" }
                         )
                     )
                     newReviews++
-                    log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Added Wikipedia guide context", System.currentTimeMillis() - start)
+                }
+                if (list.isNotEmpty()) {
+                    log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Collated ${list.size} Reddit discussion snippet(s)")
                 }
             }
-        }
+            .onFailure { err ->
+                log(LogStage.REVIEW, LogStatus.WARNING, place.name, "Reddit unavailable: ${err.message?.take(85)}")
+            }
 
-        // 3. Wikivoyage travel snippet
-        geoClient.fetchWikivoyageSnippet(place.name, prefs.centerLabel).onSuccess { rawSnippet ->
-            val snippet = normalizeSnippet(rawSnippet)
-            collectedReviews.add(
-                ReviewSnippetEntity(
-                    placeId = place.id,
-                    sourceName = snippet.sourceName,
-                    sourceUrl = snippet.sourceUrl,
-                    text = snippet.text,
-                    rating = snippet.rating,
-                    sentiment = snippet.sentiment,
-                    authorName = snippet.authorName,
-                    relativeTime = snippet.relativeTime,
-                    sourceType = snippet.sourceType.ifBlank { "WIKIVOYAGE" }
-                )
-            )
-            newReviews++
-        }
-
-        // 4. Community/Reddit review mentions (strictly filtered to this place)
-        geoClient.fetchRedditOrForumDiscovery(place.name, prefs.centerLabel).onSuccess { list ->
-            list.forEach { rawSnippet ->
-                val snippet = normalizeSnippet(rawSnippet)
-                collectedReviews.add(
-                    ReviewSnippetEntity(
-                        placeId = place.id,
-                        sourceName = snippet.sourceName,
-                        sourceUrl = snippet.sourceUrl,
-                        text = snippet.text,
-                        rating = snippet.rating,
-                        sentiment = snippet.sentiment,
-                        authorName = snippet.authorName,
-                        relativeTime = snippet.relativeTime,
-                        sourceType = snippet.sourceType.ifBlank { "REDDIT" }
+        // 5. Web search collation (MakeMyTrip, Agoda, Booking, TripAdvisor, Yelp, Zomato, Klook, etc.)
+        geoClient.fetchWebReviews(place.name, prefs.centerLabel, place.category == "FOOD", place.category)
+            .onSuccess { list ->
+                val accessibleUrls = mutableListOf<Pair<String, String>>()
+                list.forEach { rawSnippet ->
+                    val snippet = normalizeSnippet(rawSnippet)
+                    collectedReviews.add(
+                        ReviewSnippetEntity(
+                            placeId = place.id,
+                            sourceName = snippet.sourceName,
+                            sourceUrl = snippet.sourceUrl,
+                            text = snippet.text,
+                            rating = snippet.rating,
+                            sentiment = snippet.sentiment,
+                            authorName = snippet.authorName,
+                            relativeTime = snippet.relativeTime,
+                            sourceType = snippet.sourceType.ifBlank { "WEB" }
+                        )
                     )
+                    newReviews++
+                    val u = snippet.sourceUrl
+                    if (u.startsWith("https://") && u != primaryUrl && !com.example.data.remote.TravelPlatformCatalog.isLikelyBotProtectedHost(u)) {
+                        accessibleUrls.add(u to snippet.sourceName)
+                    }
+                }
+                if (list.isNotEmpty()) {
+                    log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Collated ${list.size} web/OTA snippet(s)")
+                }
+                // Deep-extract up to 2 accessible non-bot-protected pages discovered in search results
+                accessibleUrls.distinctBy { it.first }.take(2).forEach { (url, label) ->
+                    obscuraRunner.extractPage(url, label, prefs, specs)
+                        .onSuccess { subRaw -> processExtractedPage(subRaw) }
+                        .onFailure { e ->
+                            log(LogStage.OBSCURA_WEB, LogStatus.WARNING, place.name, "$label blocked/failed: ${e.message?.take(80)}")
+                        }
+                }
+            }
+            .onFailure { err ->
+                log(
+                    LogStage.OBSCURA_WEB,
+                    LogStatus.WARNING,
+                    place.name,
+                    "${err.message?.take(95)} — tap travel site chips on place details to browse directly"
                 )
-                newReviews++
             }
-            if (list.isNotEmpty()) {
-                log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Collated ${list.size} Reddit discussion snippet(s)")
-            }
-        }
-
-        // 5. Web review collation (TripAdvisor, Yelp, Zomato, Eater, Michelin, Google snippets via search)
-        geoClient.fetchWebReviews(place.name, prefs.centerLabel, place.category == "FOOD").onSuccess { list ->
-            list.forEach { rawSnippet ->
-                val snippet = normalizeSnippet(rawSnippet)
-                collectedReviews.add(
-                    ReviewSnippetEntity(
-                        placeId = place.id,
-                        sourceName = snippet.sourceName,
-                        sourceUrl = snippet.sourceUrl,
-                        text = snippet.text,
-                        rating = snippet.rating,
-                        sentiment = snippet.sentiment,
-                        authorName = snippet.authorName,
-                        relativeTime = snippet.relativeTime,
-                        sourceType = snippet.sourceType.ifBlank { "WEB" }
-                    )
-                )
-                newReviews++
-            }
-            if (list.isNotEmpty()) {
-                log(LogStage.REVIEW, LogStatus.SUCCESS, place.name, "Collated ${list.size} web review snippet(s)")
-            }
-        }
 
         // 6. Optional Google Places enrichment & reviews (auto-activates when MAPS_API_KEY is set)
         if (GooglePlacesClient.isConfigured()) {
-            googlePlacesClient.fetchGoogleEnrichmentForPlace(place, prefs.centerLabel, prefs.baseLanguageCode)
+            googlePlacesClient.fetchGoogleEnrichmentForPlace(place, prefs.centerLabel, resolvedLang)
                 .onSuccess { enrichment ->
                     if (enrichment != null) {
                         if (bestImageUrl.isBlank() && enrichment.imageUrl.isNotBlank()) bestImageUrl = enrichment.imageUrl
@@ -853,13 +1101,15 @@ class ScoutRepository(
             address = discoveredAddress
         )
 
-        // Persist deduplicated reviews cleanly by sourceType
+        // Persist deduplicated reviews cleanly by sourceType inside a transaction
         val dedupedNewReviews = MenuAndReviewEnricher.deduplicateReviews(collectedReviews)
         if (dedupedNewReviews.isNotEmpty()) {
-            dedupedNewReviews.map { it.sourceType }.distinct().forEach { srcType ->
-                db.reviewDao().clearForSourceType(place.id, srcType)
+            db.withTransaction {
+                dedupedNewReviews.map { it.sourceType }.distinct().forEach { srcType ->
+                    db.reviewDao().clearForSourceType(place.id, srcType)
+                }
+                db.reviewDao().insertAll(dedupedNewReviews)
             }
-            db.reviewDao().insertAll(dedupedNewReviews)
         }
 
         val allReviews = db.reviewDao().getReviewsSnapshot(place.id)
@@ -895,10 +1145,12 @@ class ScoutRepository(
             }
         }
 
-        // Persist cleanly (avoid wiping previously cached menus if new run got 0)
+        // Persist cleanly inside a transaction (avoid wiping previously cached menus if new run got 0)
         if (finalMenusToPersist.isNotEmpty()) {
-            db.menuDao().clearForPlace(place.id)
-            db.menuDao().insertAll(finalMenusToPersist)
+            db.withTransaction {
+                db.menuDao().clearForPlace(place.id)
+                db.menuDao().insertAll(finalMenusToPersist)
+            }
         }
 
         val allMenus = db.menuDao().getMenuSnapshot(place.id)
@@ -929,6 +1181,109 @@ class ScoutRepository(
         }
 
         return allMenus.size to allReviews.size
+    }
+
+    /**
+     * Parses a page DOM explicitly loaded & saved by the user inside the interactive
+     * Obscura Sandbox Browser (e.g., MakeMyTrip, Agoda, Booking.com, TripAdvisor, or
+     * a venue's own site) and merges extracted menus, reviews, structured facts & photo
+     * into the local offline Room cache.
+     */
+    suspend fun ingestSandboxCapturedPage(
+        placeId: String,
+        sourceUrl: String,
+        rawJsonString: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val place = db.placeDao().getPlaceById(placeId) ?: error("Place not found")
+            val prefs = prefsRepo.preferencesFlow.first()
+            val specs = buildSet {
+                addAll(prefs.activeFoodSpecs)
+                if (prefs.customFoodKeyword.isNotBlank()) add(prefs.customFoodKeyword)
+            }
+            val unescaped = if (rawJsonString.startsWith("\"") && rawJsonString.endsWith("\"")) {
+                JSONArray("[$rawJsonString]").getString(0)
+            } else rawJsonString
+            val (sourceLabel, _) = MenuAndReviewEnricher.detectSourceLabel(sourceUrl, "Sandbox Capture")
+            val page = obscuraRunner.parseExtractedJson(
+                jsonStr = unescaped,
+                url = sourceUrl,
+                sourceName = sourceLabel,
+                foodSpecs = specs,
+                latencyMs = 0L,
+                allowChallengeContent = false
+            )
+            val newReviews = page.reviews.map { r ->
+                ReviewSnippetEntity(
+                    placeId = place.id,
+                    sourceName = r.sourceName,
+                    sourceUrl = r.sourceUrl,
+                    text = r.text,
+                    rating = r.rating,
+                    sentiment = r.sentiment,
+                    authorName = r.authorName,
+                    relativeTime = r.relativeTime,
+                    sourceType = r.sourceType.ifBlank { "WEB" }
+                )
+            }
+            val newMenus = page.menuItems.map { m ->
+                MenuItemEntity(
+                    placeId = place.id,
+                    name = m.name,
+                    section = m.section,
+                    priceText = m.priceText,
+                    dietaryTags = m.dietaryTags,
+                    sourceUrl = sourceUrl,
+                    description = m.description,
+                    sourceLabel = "$sourceLabel Capture",
+                    imageUrl = m.imageUrl
+                )
+            }
+            db.withTransaction {
+                if (newReviews.isNotEmpty()) {
+                    val existingKeys = db.reviewDao().getReviewsSnapshot(place.id)
+                        .map { "${it.sourceType}:${MenuAndReviewEnricher.normalizePlaceName(it.text.take(60))}" }
+                        .toSet()
+                    val freshReviews = MenuAndReviewEnricher.deduplicateReviews(newReviews).filterNot {
+                        "${it.sourceType}:${MenuAndReviewEnricher.normalizePlaceName(it.text.take(60))}" in existingKeys
+                    }
+                    if (freshReviews.isNotEmpty()) db.reviewDao().insertAll(freshReviews)
+                }
+                if (newMenus.isNotEmpty()) {
+                    val existingNames = db.menuDao().getMenuSnapshot(place.id)
+                        .map { MenuAndReviewEnricher.normalizePlaceName(it.name) }.toSet()
+                    val fresh = newMenus.filterNot { MenuAndReviewEnricher.normalizePlaceName(it.name) in existingNames }
+                    if (fresh.isNotEmpty()) db.menuDao().insertAll(fresh)
+                }
+                if (place.imageUrl.isBlank() && page.imageUrl.isNotBlank()) {
+                    db.placeDao().updatePlaceImage(place.id, page.imageUrl)
+                }
+                val totalMenus = db.menuDao().getMenuSnapshot(place.id).size
+                val allRevs = db.reviewDao().getReviewsSnapshot(place.id)
+                val updatedRating = when {
+                    place.googleRatingCount > 0 && place.ratingSignal > 0f -> place.ratingSignal
+                    else -> allRevs.mapNotNull { it.rating }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
+                        ?: place.ratingSignal
+                }
+                db.placeDao().updatePlaceStats(
+                    id = place.id,
+                    menuCount = totalMenus,
+                    reviewCount = allRevs.size,
+                    rating = updatedRating,
+                    description = place.shortDescription
+                )
+            }
+            regeneratePlaceSummary(place.id)
+            log(
+                LogStage.OBSCURA_WEB,
+                LogStatus.SUCCESS,
+                place.name,
+                "Saved ${newMenus.size} menu/price item(s) & ${newReviews.size} snippet(s) from $sourceLabel"
+            )
+            "Saved ${newMenus.size} item(s) & ${newReviews.size} review/detail snippet(s) from $sourceLabel"
+        }.onFailure { err ->
+            log(LogStage.OBSCURA_WEB, LogStatus.WARNING, "Sandbox Capture", "Capture skipped: ${err.message?.take(90)}")
+        }
     }
 
     private fun computeSignalFromSentiment(base: Float, reviews: List<ReviewSnippetEntity>): Float {
@@ -964,14 +1319,15 @@ class ScoutRepository(
 
     suspend fun cacheCurrentAreaOffline(): Result<CachedAreaEntity> {
         val prefs = prefsRepo.preferencesFlow.first()
-        if (networkStatus.value.effectiveOffline) {
-            return Result.failure(IllegalStateException("Disable Offline Mode to download map tiles."))
-        }
         val box = OsmTileCacheHelper.boundingBoxForRadius(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
-        val estTiles = OsmTileCacheHelper.estimateTileCount(box, prefs.cacheMinZoom, prefs.cacheMaxZoom)
         val areaKey = OverpassNominatimClient.makeAreaKey(prefs.centerLat, prefs.centerLon, prefs.radiusKm)
-        val placeCount = db.placeDao().getAllPlacesSnapshot().size
-        val estMb = (estTiles * 22L / 1024f) // avg ~22KB per OSM raster tile
+        val areaPlaces = getActiveAreaPlacesSnapshot(prefs)
+        val placeCount = areaPlaces.size
+        // Honest metadata estimate for cached places/menus/reviews (Google Maps manages its own road tiles)
+        val areaPlaceIds = areaPlaces.map { it.id }.toSet()
+        val menuBytes = if (areaPlaceIds.isEmpty()) 0L else db.menuDao().getAllMenusSnapshot().count { it.placeId in areaPlaceIds } * 220L
+        val revBytes = if (areaPlaceIds.isEmpty()) 0L else db.reviewDao().getAllReviewsSnapshot().count { it.placeId in areaPlaceIds } * 420L
+        val estMb = ((placeCount * 650L + menuBytes + revBytes) / (1024f * 1024f)).coerceAtLeast(0.01f)
 
         val entity = CachedAreaEntity(
             areaKey = areaKey,
@@ -985,57 +1341,28 @@ class ScoutRepository(
             maxLon = box.lonEast,
             minZoom = prefs.cacheMinZoom,
             maxZoom = prefs.cacheMaxZoom,
-            tileCount = estTiles,
+            tileCount = 0,
             estimatedSizeMb = estMb,
             placeCount = placeCount,
-            status = AreaCacheStatus.DOWNLOADING.name
+            status = AreaCacheStatus.READY.name,
+            lastRefreshedAt = System.currentTimeMillis()
         )
+        regenerateAreaSummary(areaKey, prefs)
         db.cachedAreaDao().upsert(entity)
         _tileCacheProgress.value = TileCacheProgress(
-            isDownloading = true,
+            isDownloading = false,
             areaLabel = prefs.centerLabel,
-            tilesDone = 0,
-            tilesTotal = estTiles,
-            statusText = "Downloading $estTiles map tiles for ${prefs.centerLabel}..."
+            tilesDone = placeCount,
+            tilesTotal = placeCount,
+            failedTiles = 0,
+            statusText = "Saved $placeCount spot(s) & digest offline. For offline road tiles, save this area in Google Maps."
         )
-
-        withContext(Dispatchers.Main) {
-            OsmTileCacheHelper.downloadTilesForArea(
-                context = context,
-                box = box,
-                minZoom = prefs.cacheMinZoom,
-                maxZoom = prefs.cacheMaxZoom,
-                onProgress = { done, total ->
-                    _tileCacheProgress.update {
-                        it.copy(
-                            tilesDone = done,
-                            tilesTotal = total,
-                            statusText = "Caching tiles ($done / $total)"
-                        )
-                    }
-                },
-                onComplete = { errors ->
-                    val status = if (errors == 0) AreaCacheStatus.READY else AreaCacheStatus.PARTIAL
-                    scope.launch {
-                        db.cachedAreaDao().upsert(entity.copy(status = status.name, lastRefreshedAt = System.currentTimeMillis()))
-                        log(
-                            LogStage.CACHE,
-                            if (errors == 0) LogStatus.SUCCESS else LogStatus.WARNING,
-                            prefs.centerLabel,
-                            if (errors == 0) "Cached $estTiles tiles offline" else "Cached with $errors tile error(s)"
-                        )
-                    }
-                    _tileCacheProgress.value = TileCacheProgress(
-                        isDownloading = false,
-                        areaLabel = prefs.centerLabel,
-                        tilesDone = estTiles,
-                        tilesTotal = estTiles,
-                        failedTiles = errors,
-                        statusText = if (errors == 0) "Area ready offline!" else "Cached ($errors errors)"
-                    )
-                }
-            )
-        }
+        log(
+            LogStage.CACHE,
+            LogStatus.SUCCESS,
+            prefs.centerLabel,
+            "Saved $placeCount local spot(s) & summary offline (map tiles managed in Google Maps app)"
+        )
         return Result.success(entity)
     }
 
@@ -1105,10 +1432,22 @@ class ScoutRepository(
         notes: String = ""
     ) {
         val safeDays = dayCount.coerceIn(1, 21)
-        db.tripDao().updateTrip(tripId, title.trim(), areaLabel.trim(), startDateEpochDay, safeDays, notes.trim())
-        // Reschedule reminders if start date changed
+        val affectedItems = db.withTransaction {
+            db.tripDao().updateTrip(tripId, title.trim(), areaLabel.trim(), startDateEpochDay, safeDays, notes.trim())
+            val items = db.itineraryDao().getItemsForTripSnapshot(tripId)
+            val clampedExpenses = db.expenseDao().getForTripSnapshot(tripId).filter { it.dayIndex > safeDays }
+                .map { it.copy(dayIndex = safeDays) }
+            if (clampedExpenses.isNotEmpty()) db.expenseDao().upsertAll(clampedExpenses)
+            // Prevent stops from becoming orphaned/invisible if user shrinks trip duration
+            items.map { item ->
+                if (item.dayIndex > safeDays) {
+                    db.itineraryDao().moveToDay(item.id, safeDays)
+                    item.copy(dayIndex = safeDays)
+                } else item
+            }
+        }
         val trip = db.tripDao().getTripById(tripId) ?: return
-        db.itineraryDao().getItemsForTripSnapshot(tripId).forEach { item ->
+        affectedItems.forEach { item ->
             syncReminderForItem(trip, item)
         }
     }
@@ -1123,10 +1462,15 @@ class ScoutRepository(
     suspend fun deleteTrip(tripId: Long) {
         val items = db.itineraryDao().getItemsForTripSnapshot(tripId)
         items.forEach { ItineraryReminderScheduler.cancelReminder(context, it.id) }
-        db.packingDao().clearForTrip(tripId)
-        db.expenseDao().clearForTrip(tripId)
-        db.travelNoteDao().clearForTrip(tripId)
-        db.tripDao().deleteTrip(tripId)
+        db.withTransaction {
+            db.packingDao().clearForTrip(tripId)
+            db.expenseDao().clearForTrip(tripId)
+            db.tripMemberDao().clearForTrip(tripId)
+            db.tollDao().clearCheckpointsForTrip(tripId)
+            db.tollDao().clearCrossingsForTrip(tripId)
+            db.travelNoteDao().clearForTrip(tripId)
+            db.tripDao().deleteTrip(tripId)
+        }
     }
 
     // --- Category-Based Smart Packing List ---
@@ -1182,16 +1526,19 @@ class ScoutRepository(
         replaceExisting: Boolean
     ): Int {
         val dayCount = if (tripId > 0L) db.tripDao().getTripById(tripId)?.dayCount ?: 3 else 3
-        if (replaceExisting) {
-            db.packingDao().clearForTrip(tripId)
-        }
-        val existingNames = db.packingDao().getForTripSnapshot(tripId)
-            .map { it.name.lowercase() }
-            .toSet()
-        val generated = PackingCatalog.instantiateTemplate(template, tripId, dayCount)
-            .filter { replaceExisting || it.name.lowercase() !in existingNames }
-        if (generated.isNotEmpty()) {
-            db.packingDao().insertAll(generated)
+        val generated = db.withTransaction {
+            if (replaceExisting) {
+                db.packingDao().clearForTrip(tripId)
+            }
+            val existingNames = db.packingDao().getForTripSnapshot(tripId)
+                .map { it.name.lowercase(Locale.ROOT) }
+                .toSet()
+            val items = PackingCatalog.instantiateTemplate(template, tripId, dayCount)
+                .filter { replaceExisting || it.name.lowercase(Locale.ROOT) !in existingNames }
+            if (items.isNotEmpty()) {
+                db.packingDao().insertAll(items)
+            }
+            items
         }
         log(LogStage.CACHE, LogStatus.INFO, template.title, "Applied ${generated.size} packing items ($dayCount days)")
         return generated.size
@@ -1328,6 +1675,21 @@ class ScoutRepository(
         db.itineraryDao().deleteItem(itemId)
     }
 
+    suspend fun rescheduleAllFutureReminders(): Int = withContext(Dispatchers.IO) {
+        val tripsById = db.tripDao().getAllTripsSnapshot().associateBy { it.id }
+        val items = db.itineraryDao().getAllItemsSnapshot()
+        var count = 0
+        items.forEach { item ->
+            val trip = tripsById[item.tripId] ?: return@forEach
+            if (item.reminderEnabled && !item.isCompleted) {
+                if (syncReminderForItem(trip, item)) count++
+            } else {
+                ItineraryReminderScheduler.cancelReminder(context, item.id)
+            }
+        }
+        count
+    }
+
     suspend fun exportItineraryJson(): String = withContext(Dispatchers.IO) {
         val prefs = prefsRepo.preferencesFlow.first()
         val saved = db.placeDao().getSavedPlacesSnapshot().ifEmpty { db.placeDao().getAllPlacesSnapshot().take(25) }
@@ -1362,6 +1724,40 @@ class ScoutRepository(
                 )
             }
             tObj.put("stops", stopsArr)
+            val tripMembers = db.tripMemberDao().getForTripSnapshot(trip.id)
+            val membersArr = JSONArray()
+            tripMembers.forEach { m ->
+                membersArr.put(JSONObject().apply {
+                    put("id", m.id); put("name", m.name); put("email", m.email)
+                    put("role", m.role); put("colorHex", m.colorHex)
+                    put("defaultShareWeight", m.defaultShareWeight); put("isSelf", m.isSelf)
+                })
+            }
+            tObj.put("members", membersArr)
+            val tripExpenses = db.expenseDao().getForTripSnapshot(trip.id)
+            val expArr = JSONArray()
+            tripExpenses.forEach { e ->
+                expArr.put(JSONObject().apply {
+                    put("id", e.id); put("title", e.title); put("category", e.category)
+                    put("amount", e.amount); put("currencyCode", e.currencyCode)
+                    put("dayIndex", e.dayIndex); put("notes", e.notes)
+                    put("paidByMemberId", e.paidByMemberId); put("splitMode", e.splitMode)
+                    put("splitMemberIds", e.splitMemberIds); put("splitSharesJson", e.splitSharesJson)
+                    put("isAutoGenerated", e.isAutoGenerated); put("tags", e.tags)
+                })
+            }
+            tObj.put("expenses", expArr)
+            val tripTolls = db.tollDao().getCheckpointsForTripOrGlobal(trip.id).filter { it.tripId == trip.id }
+            val tollsArr = JSONArray()
+            tripTolls.forEach { cp ->
+                tollsArr.put(JSONObject().apply {
+                    put("name", cp.name); put("tollType", cp.tollType)
+                    put("lat", cp.lat); put("lon", cp.lon)
+                    put("feeAmount", cp.feeAmount); put("currencyCode", cp.currencyCode)
+                    put("vehicleClass", cp.vehicleClass); put("isEstimated", cp.isEstimated)
+                })
+            }
+            tObj.put("tolls", tollsArr)
             tripsArr.put(tObj)
         }
         root.put("trips", tripsArr)
@@ -1413,7 +1809,7 @@ class ScoutRepository(
         prefsRepo.setLlmModel("", "")
     }
 
-    // --- Offline Trip Expense Tracker & Local Currency Rates ---
+    // --- Offline Trip Expense Tracker, Members, Bulk Edit, Email & Automated Tolls ---
     suspend fun upsertExpense(
         tripId: Long,
         title: String,
@@ -1422,8 +1818,16 @@ class ScoutRepository(
         currencyCode: String,
         dayIndex: Int,
         notes: String,
-        existingId: Long = 0L
+        existingId: Long = 0L,
+        paidByMemberId: Long? = null,
+        splitMode: String = "EQUAL",
+        splitMemberIds: String = "",
+        splitSharesJson: String = "",
+        tollCheckpointId: Long? = null,
+        isAutoGenerated: Boolean = false,
+        tags: String = ""
     ): Long {
+        val existing = if (existingId > 0L) db.expenseDao().getById(existingId) else null
         return db.expenseDao().upsert(
             ExpenseEntity(
                 id = existingId,
@@ -1434,7 +1838,14 @@ class ScoutRepository(
                 currencyCode = currencyCode.trim().uppercase(Locale.US).ifBlank { "USD" },
                 dayIndex = dayIndex.coerceAtLeast(1),
                 notes = notes.trim(),
-                spentAt = System.currentTimeMillis()
+                spentAt = existing?.spentAt ?: System.currentTimeMillis(),
+                paidByMemberId = paidByMemberId,
+                splitMode = splitMode,
+                splitMemberIds = splitMemberIds,
+                splitSharesJson = splitSharesJson,
+                tollCheckpointId = tollCheckpointId ?: existing?.tollCheckpointId,
+                isAutoGenerated = isAutoGenerated || (existing?.isAutoGenerated == true),
+                tags = ExpenseCatalog.normalizeTags(tags).joinToString(",")
             )
         )
     }
@@ -1443,9 +1854,374 @@ class ScoutRepository(
         db.expenseDao().deleteById(id)
     }
 
-    suspend fun saveCurrencyRate(code: String, name: String, symbol: String, unitsPerUsd: Double) {
+    suspend fun bulkUpdateExpenses(
+        ids: List<Long>,
+        patch: BulkExpensePatch,
+        maxDays: Int
+    ): Int = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext 0
+        db.withTransaction {
+            val targets = db.expenseDao().getByIds(ids)
+            if (targets.isEmpty()) return@withTransaction 0
+            val rates = ExpenseCatalog.rateMap(db.currencyRateDao().getAllSnapshot())
+            val updated = ExpenseSettlementEngine.applyBulkPatch(targets, patch, maxDays, rates)
+            db.expenseDao().upsertAll(updated)
+            updated.size
+        }
+    }
+
+    suspend fun bulkDeleteExpenses(ids: List<Long>): Int = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext 0
+        db.withTransaction {
+            db.expenseDao().deleteByIds(ids)
+            ids.size
+        }
+    }
+
+    suspend fun upsertTripMember(
+        tripId: Long,
+        name: String,
+        email: String,
+        role: String,
+        colorHex: String,
+        defaultShareWeight: Double,
+        isSelf: Boolean,
+        notes: String = "",
+        existingId: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val id = db.tripMemberDao().upsert(
+                TripMemberEntity(
+                    id = existingId,
+                    tripId = tripId,
+                    name = name.trim(),
+                    email = email.trim(),
+                    role = role.trim().ifBlank { "Traveler" },
+                    colorHex = colorHex.ifBlank { ExpenseCatalog.memberPaletteHex.first() },
+                    defaultShareWeight = defaultShareWeight.takeIf { it.isFinite() && it > 0.0 } ?: 1.0,
+                    isSelf = isSelf,
+                    notes = notes.trim()
+                )
+            )
+            if (isSelf) {
+                db.tripMemberDao().clearOtherSelfFlags(tripId, id)
+            }
+            id
+        }
+    }
+
+    suspend fun deleteTripMember(memberId: Long) = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val member = db.tripMemberDao().getById(memberId) ?: return@withTransaction
+            val expenses = db.expenseDao().getForTripSnapshot(member.tripId)
+            val scrubbed = expenses.mapNotNull { e ->
+                val needsPayerClear = e.paidByMemberId == memberId
+                val ids = ExpenseSettlementEngine.parseMemberIds(e.splitMemberIds)
+                val needsIdsScrub = memberId in ids
+                val shares = ExpenseSettlementEngine.parseCustomShares(e.splitSharesJson)
+                val needsSharesScrub = memberId in shares
+                if (!needsPayerClear && !needsIdsScrub && !needsSharesScrub) null
+                else e.copy(
+                    paidByMemberId = if (needsPayerClear) null else e.paidByMemberId,
+                    splitMemberIds = if (needsIdsScrub) ExpenseSettlementEngine.encodeMemberIds(ids.filterNot { it == memberId }) else e.splitMemberIds,
+                    splitSharesJson = if (needsSharesScrub) ExpenseSettlementEngine.encodeCustomShares(shares - memberId) else e.splitSharesJson
+                )
+            }
+            if (scrubbed.isNotEmpty()) db.expenseDao().upsertAll(scrubbed)
+            db.tripMemberDao().deleteById(memberId)
+        }
+    }
+
+    suspend fun buildExpenseEmailDraft(
+        tripId: Long,
+        homeCurrency: String,
+        customIntro: String = "",
+        focusMemberId: Long? = null,
+        subsetIds: List<Long>? = null,
+        customRecipients: List<String> = emptyList()
+    ): ExpenseEmailDraft = withContext(Dispatchers.IO) {
+        val trip = if (tripId > 0L) db.tripDao().getTripById(tripId) else null
+        val allExpenses = db.expenseDao().getForTripSnapshot(tripId)
+        val expenses = if (!subsetIds.isNullOrEmpty()) {
+            val idSet = subsetIds.toSet()
+            allExpenses.filter { it.id in idSet }
+        } else allExpenses
+        val members = db.tripMemberDao().getForTripSnapshot(tripId)
+        val rates = ExpenseCatalog.rateMap(db.currencyRateDao().getAllSnapshot())
+        val focusMember = focusMemberId?.let { id -> members.firstOrNull { it.id == id } }
+        ExpenseEmailComposer.composeDraft(
+            trip = trip,
+            expenses = expenses,
+            members = members,
+            homeCurrency = homeCurrency,
+            rates = rates,
+            customIntro = customIntro,
+            focusMember = focusMember,
+            selectedSubsetOnly = !subsetIds.isNullOrEmpty(),
+            customRecipients = customRecipients
+        )
+    }
+
+    // --- Automated Route Toll Checkpoints & Crossings ---
+    suspend fun discoverTollsAround(
+        tripId: Long,
+        lat: Double,
+        lon: Double,
+        radiusKm: Double = 15.0
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val prefs = prefsRepo.preferencesFlow.first()
+        if (isEffectivelyOfflineNow(prefs)) {
+            return@withContext Result.failure(IOException("Offline mode active — reconnect to scan route tolls"))
+        }
+        val rates = ExpenseCatalog.rateMap(db.currencyRateDao().getAllSnapshot())
+        val vehicleClass = runCatching { VehicleClass.valueOf(prefs.tollVehicleClass) }.getOrDefault(VehicleClass.CAR)
+        val areaKey = OverpassNominatimClient.makeAreaKey(lat, lon, radiusKm)
+
+        val result = geoClient.discoverTollsAndCrossings(
+            centerLat = lat,
+            centerLon = lon,
+            radiusKm = radiusKm,
+            areaKey = areaKey,
+            tripId = tripId,
+            fallbackCurrency = prefs.homeCurrencyCode,
+            vehicleClass = vehicleClass,
+            fallbackFeeUsd = prefs.tollFallbackFeeUsd,
+            rates = rates,
+            triggerRadiusMeters = prefs.tollTriggerRadiusMeters.toFloat()
+        )
+        result.fold(
+            onSuccess = { (discovered, mirror) ->
+                var insertedCount = 0
+                db.withTransaction {
+                    discovered.forEach { cp ->
+                        val existing = if (cp.osmId.isNotBlank()) {
+                            db.tollDao().getCheckpointByOsmId(cp.osmId, tripId)
+                        } else null
+                        if (existing == null) {
+                            db.tollDao().upsertCheckpoint(cp)
+                            insertedCount++
+                        } else if (existing.isEstimated && !cp.isEstimated) {
+                            db.tollDao().upsertCheckpoint(
+                                existing.copy(
+                                    feeAmount = cp.feeAmount,
+                                    currencyCode = cp.currencyCode,
+                                    isEstimated = false,
+                                    notes = cp.notes
+                                )
+                            )
+                        }
+                    }
+                }
+                log(
+                    LogStage.TOLL,
+                    LogStatus.SUCCESS,
+                    prefs.centerLabel,
+                    "Scanned ${discovered.size} toll(s) via ${mirror.substringAfter("://").substringBefore('/')} ($insertedCount new)"
+                )
+                Result.success(discovered.size)
+            },
+            onFailure = { err ->
+                log(LogStage.TOLL, LogStatus.WARNING, prefs.centerLabel, "Toll scan failed: ${err.message?.take(90)}")
+                Result.failure(err)
+            }
+        )
+    }
+
+    suspend fun upsertTollCheckpoint(
+        tripId: Long,
+        name: String,
+        tollType: String,
+        lat: Double,
+        lon: Double,
+        feeAmount: Double,
+        currencyCode: String,
+        vehicleClass: String,
+        triggerRadiusMeters: Float,
+        isAutoTrackEnabled: Boolean,
+        isEstimated: Boolean = false,
+        notes: String = "",
+        existingId: Long = 0L
+    ): Long = withContext(Dispatchers.IO) {
+        val existing = if (existingId > 0L) db.tollDao().getCheckpointById(existingId) else null
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            error("Invalid toll coordinates")
+        }
+        val safeRadius = if (triggerRadiusMeters.isFinite()) triggerRadiusMeters.coerceIn(80f, 500f) else 180f
+        val safeFee = if (feeAmount.isFinite()) feeAmount.coerceAtLeast(0.0) else 0.0
+        val cleanCurrency = currencyCode.trim().uppercase(Locale.US).takeIf { it.matches(Regex("^[A-Z]{2,5}$")) } ?: "USD"
+        db.tollDao().upsertCheckpoint(
+            TollCheckpointEntity(
+                id = existingId,
+                tripId = tripId,
+                osmId = existing?.osmId.orEmpty(),
+                name = name.trim(),
+                tollType = tollType.uppercase(Locale.US),
+                lat = lat,
+                lon = lon,
+                triggerRadiusMeters = safeRadius,
+                feeAmount = safeFee,
+                currencyCode = cleanCurrency,
+                vehicleClass = vehicleClass.uppercase(Locale.US),
+                isEstimated = isEstimated,
+                isAutoTrackEnabled = isAutoTrackEnabled,
+                notes = notes.trim(),
+                areaKey = existing?.areaKey.orEmpty(),
+                lastCrossedAt = existing?.lastCrossedAt ?: 0L,
+                createdAt = existing?.createdAt ?: System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun setTollCheckpointAutoTrack(id: Long, enabled: Boolean) = withContext(Dispatchers.IO) {
+        db.tollDao().setCheckpointAutoTrack(id, enabled)
+    }
+
+    suspend fun deleteTollCheckpoint(id: Long) = withContext(Dispatchers.IO) {
+        db.tollDao().deleteCheckpoint(id)
+    }
+
+    suspend fun getCheckpointsForTracking(tripId: Long): List<TollCheckpointEntity> = withContext(Dispatchers.IO) {
+        db.tollDao().getCheckpointsForTripOrGlobal(tripId)
+    }
+
+    suspend fun recordTollCrossing(
+        tripId: Long,
+        tourSessionId: Long?,
+        checkpoint: TollCheckpointEntity,
+        lat: Double,
+        lon: Double,
+        dayIndex: Int,
+        autoAddExpense: Boolean,
+        wasAutoDetected: Boolean,
+        timestampMs: Long = System.currentTimeMillis()
+    ): Pair<Long, Long?> = withContext(Dispatchers.IO) {
+        val members = db.tripMemberDao().getForTripSnapshot(tripId)
+        val selfMemberId = members.firstOrNull { it.isSelf }?.id
+        val status = when {
+            autoAddExpense && wasAutoDetected -> "AUTO_ADDED"
+            autoAddExpense -> "MANUAL"
+            else -> "SKIPPED"
+        }
+        val (crossingId, expenseId) = db.withTransaction {
+            val expId: Long? = if (autoAddExpense && checkpoint.feeAmount >= 0.0) {
+                db.expenseDao().upsert(
+                    ExpenseEntity(
+                        tripId = tripId,
+                        title = "Toll: ${checkpoint.name}",
+                        category = "Tolls & Fees",
+                        amount = checkpoint.feeAmount,
+                        currencyCode = checkpoint.currencyCode,
+                        dayIndex = dayIndex.coerceAtLeast(1),
+                        notes = buildString {
+                            append(if (wasAutoDetected) "Auto-added on crossing" else "Logged toll crossing")
+                            append(" · ${checkpoint.vehicleClass}")
+                            if (checkpoint.isEstimated) append(" · Estimated tariff")
+                        },
+                        spentAt = timestampMs,
+                        paidByMemberId = selfMemberId,
+                        splitMode = "EQUAL",
+                        tollCheckpointId = checkpoint.id,
+                        isAutoGenerated = wasAutoDetected,
+                        tags = if (wasAutoDetected) "toll,auto-route" else "toll"
+                    )
+                )
+            } else null
+
+            val crossId = db.tollDao().upsertCrossing(
+                TollCrossingEventEntity(
+                    tripId = tripId,
+                    tourSessionId = tourSessionId,
+                    tollCheckpointId = checkpoint.id,
+                    tollName = checkpoint.name,
+                    tollType = checkpoint.tollType,
+                    crossedAt = timestampMs,
+                    lat = lat,
+                    lon = lon,
+                    feeAmount = checkpoint.feeAmount,
+                    currencyCode = checkpoint.currencyCode,
+                    vehicleClass = checkpoint.vehicleClass,
+                    isEstimated = checkpoint.isEstimated,
+                    linkedExpenseId = expId,
+                    wasAutoAdded = wasAutoDetected,
+                    status = status
+                )
+            )
+            db.tollDao().updateCheckpointLastCrossed(checkpoint.id, timestampMs)
+            crossId to expId
+        }
+        val rates = ExpenseCatalog.rateMap(db.currencyRateDao().getAllSnapshot())
+        log(
+            LogStage.TOLL,
+            LogStatus.SUCCESS,
+            checkpoint.name,
+            "${if (wasAutoDetected) "Auto-logged" else "Logged"} toll ${ExpenseCatalog.formatMoney(checkpoint.feeAmount, checkpoint.currencyCode, rates)}"
+        )
+        crossingId to expenseId
+    }
+
+    suspend fun undoTollCrossing(crossingId: Long): Triple<Long, Long?, Long>? = withContext(Dispatchers.IO) {
+        db.withTransaction {
+            val ev = db.tollDao().getCrossingById(crossingId) ?: return@withTransaction null
+            ev.linkedExpenseId?.let { db.expenseDao().deleteById(it) }
+            db.tollDao().updateCrossingStatus(crossingId, "UNDONE", null)
+            val cpId = ev.tollCheckpointId ?: return@withTransaction null
+            val prevActiveMs = db.tollDao().getCrossingsForTripSnapshot(ev.tripId)
+                .filter { it.id != crossingId && it.tollCheckpointId == cpId && it.status != "UNDONE" }
+                .maxOfOrNull { it.crossedAt } ?: 0L
+            db.tollDao().updateCheckpointLastCrossed(cpId, prevActiveMs)
+            Triple(cpId, ev.tourSessionId, prevActiveMs)
+        }
+    }
+
+    suspend fun getActiveSessionTollTotal(tripId: Long, tourSessionId: Long, homeCurrency: String): Pair<Int, Double> =
+        withContext(Dispatchers.IO) {
+            val rates = ExpenseCatalog.rateMap(db.currencyRateDao().getAllSnapshot())
+            val active = db.tollDao().getCrossingsForTripSnapshot(tripId)
+                .filter { it.tourSessionId == tourSessionId && it.status != "UNDONE" }
+            active.size to active.sumOf {
+                ExpenseCatalog.convert(it.feeAmount, it.currencyCode, homeCurrency, rates)
+            }
+        }
+
+    suspend fun recoverOrphanedRecordingSessions() = withContext(Dispatchers.IO) {
+        var guard = 0
+        while (guard++ < 10) {
+            val active = db.tourDao().getActiveRecordingSession() ?: break
+            val now = System.currentTimeMillis()
+            val computedDur = ((now - active.startedAt) / 60_000L).toInt().coerceAtLeast(active.durationMinutes).coerceAtLeast(1)
+            db.tourDao().finishSession(
+                sessionId = active.id,
+                endedAt = now,
+                distKm = active.totalDistanceKm,
+                durMin = computedDur,
+                stops = active.stopCount,
+                endLabel = active.endAreaLabel.ifBlank { active.startAreaLabel }
+            )
+        }
+    }
+
+    suspend fun updateTollCrossingFee(crossingId: Long, newFee: Double, currencyCode: String) = withContext(Dispatchers.IO) {
+        val cleanFee = newFee.coerceAtLeast(0.0)
+        val cleanCode = currencyCode.trim().uppercase(Locale.US).ifBlank { "USD" }
+        db.withTransaction {
+            val ev = db.tollDao().getCrossingById(crossingId) ?: return@withTransaction
+            db.tollDao().updateCrossingFee(crossingId, cleanFee, cleanCode)
+            ev.linkedExpenseId?.let { expId ->
+                val exp = db.expenseDao().getById(expId)
+                if (exp != null) {
+                    db.expenseDao().upsert(exp.copy(amount = cleanFee, currencyCode = cleanCode))
+                }
+            }
+            ev.tollCheckpointId?.let { cpId ->
+                db.tollDao().updateCheckpointTariff(cpId, cleanFee, cleanCode, ev.vehicleClass)
+            }
+        }
+    }
+
+    suspend fun saveCurrencyRate(code: String, name: String, symbol: String, unitsPerUsd: Double): Boolean {
         val cleanCode = code.trim().uppercase(Locale.US)
-        if (cleanCode.length !in 2..5 || unitsPerUsd <= 0.0) return
+        if (!cleanCode.matches(Regex("^[A-Z]{2,5}$")) || cleanCode == "USD") return false
+        if (!unitsPerUsd.isFinite() || unitsPerUsd <= 0.0) return false
         db.currencyRateDao().upsert(
             CurrencyRateEntity(
                 code = cleanCode,
@@ -1455,6 +2231,7 @@ class ScoutRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        return true
     }
 
     suspend fun deleteCurrencyRate(code: String) {
@@ -1565,7 +2342,7 @@ class ScoutRepository(
         val isFresh = cached.isNotEmpty() && (System.currentTimeMillis() - cached.maxOf { it.fetchedAt }) < 3L * 60L * 60L * 1000L
 
         if (!force && isFresh) return Result.success(cached)
-        if (networkStatus.value.effectiveOffline) {
+        if (isEffectivelyOfflineNow(prefs)) {
             return if (cached.isNotEmpty()) Result.success(cached)
             else Result.failure(IllegalStateException("Offline mode active — no cached forecast for ${prefs.centerLabel} yet."))
         }
@@ -1574,8 +2351,10 @@ class ScoutRepository(
         return res.fold(
             onSuccess = { days ->
                 if (days.isNotEmpty()) {
-                    db.weatherForecastDao().deleteForArea(areaKey)
-                    db.weatherForecastDao().upsertAll(days)
+                    db.withTransaction {
+                        db.weatherForecastDao().deleteForArea(areaKey)
+                        db.weatherForecastDao().upsertAll(days)
+                    }
                     log(
                         LogStage.CACHE,
                         LogStatus.SUCCESS,
@@ -1626,10 +2405,15 @@ class ScoutRepository(
         )
         return result.fold(
             onSuccess = { (pitStops, source) ->
-                val savedIds = db.placeDao().getSavedPlacesSnapshot().map { it.id }.toSet()
-                val preserved = pitStops.map { p -> p.copy(isSaved = p.id in savedIds) }
+                val existingById = db.placeDao().getAllPlacesSnapshot().associateBy { it.id }
+                val preserved = pitStops.map { p ->
+                    val prev = existingById[p.id]
+                    if (prev != null) p.copy(isSaved = prev.isSaved, reviewCount = prev.reviewCount, menuCount = prev.menuCount, imageUrl = prev.imageUrl.ifBlank { p.imageUrl })
+                    else p
+                }
                 if (prefs.tourKeepLiveOnly) {
-                    db.placeDao().clearAllUnsaved()
+                    // Only clear previous unsaved pit stops so freshly discovered sights & dining remain intact
+                    db.placeDao().clearUnsavedPitStops()
                 }
                 if (preserved.isNotEmpty()) {
                     db.placeDao().upsertPlaces(preserved)
@@ -1687,17 +2471,19 @@ class ScoutRepository(
         durationMinutes: Int,
         stopCount: Int
     ) = withContext(Dispatchers.IO) {
-        db.tourDao().insertPoint(
-            TourPointEntity(
-                sessionId = sessionId,
-                lat = lat,
-                lon = lon,
-                speedMps = speedMps,
-                recordedAt = System.currentTimeMillis()
+        runCatching {
+            db.tourDao().insertPoint(
+                TourPointEntity(
+                    sessionId = sessionId,
+                    lat = lat,
+                    lon = lon,
+                    speedMps = speedMps,
+                    recordedAt = System.currentTimeMillis()
+                )
             )
-        )
-        val label = prefsRepo.preferencesFlow.first().centerLabel
-        db.tourDao().updateSessionProgress(sessionId, totalDistanceKm, durationMinutes, stopCount, label)
+            val label = prefsRepo.preferencesFlow.first().centerLabel
+            db.tourDao().updateSessionProgress(sessionId, totalDistanceKm, durationMinutes, stopCount, label)
+        }
     }
 
     suspend fun logTourMoment(
@@ -1751,7 +2537,10 @@ class ScoutRepository(
         autoClearLive: Boolean
     ): TourSessionEntity? = withContext(Dispatchers.IO) {
         val prefs = prefsRepo.preferencesFlow.first()
-        val endLabel = reverseGeocodeLabel(prefs.centerLat, prefs.centerLon)
+        val lastPoint = db.tourDao().getPointsForSessionSnapshot(sessionId).lastOrNull()
+        val endLat = lastPoint?.lat ?: prefs.centerLat
+        val endLon = lastPoint?.lon ?: prefs.centerLon
+        val endLabel = reverseGeocodeLabel(endLat, endLon, prefs.baseLanguageCode)
         val stops = db.tourDao().getMomentsForSessionSnapshot(sessionId).size
         db.tourDao().finishSession(
             sessionId = sessionId,

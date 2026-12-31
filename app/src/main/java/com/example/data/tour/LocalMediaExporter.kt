@@ -31,7 +31,9 @@ import com.example.data.local.TourPointEntity
 import com.example.data.local.TourSessionEntity
 import com.example.ui.components.PlaceTypeVisuals
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -41,7 +43,13 @@ import java.util.Locale
 object LocalMediaExporter {
 
     private fun storiesDir(context: Context): File =
-        File(context.cacheDir, "stories").apply { mkdirs() }
+        File(context.cacheDir, "stories").apply {
+            mkdirs()
+            val cutoff = System.currentTimeMillis() - 7L * 86_400_000L
+            listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach {
+                runCatching { it.delete() }
+            }
+        }
 
     private fun categoryColorInt(category: String): Int = when (category.uppercase(Locale.US)) {
         "TOURIST" -> 0xFF006D77.toInt()
@@ -65,16 +73,39 @@ object LocalMediaExporter {
             }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             var sample = 1
-            while (bounds.outWidth / sample > reqW * 2 && bounds.outHeight / sample > reqH * 2) {
+            while (bounds.outWidth / sample > reqW * 2 || bounds.outHeight / sample > reqH * 2) {
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            context.contentResolver.openInputStream(uri)?.use {
+            val decoded = context.contentResolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
+            } ?: return null
+
+            // Respect EXIF orientation so camera photos appear upright in collages & MP4 videos
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { exIn ->
+                    android.media.ExifInterface(exIn).getAttributeInt(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+
+            val matrix = android.graphics.Matrix()
+            when (orientation) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                else -> return decoded
             }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
         }.getOrNull()
     }
 
@@ -88,7 +119,9 @@ object LocalMediaExporter {
             val width = 1080
             val height = 1920
             val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
+            val outFile = File(storiesDir(context), "roam_collage_${session.id}_${System.currentTimeMillis()}.png")
+            try {
+                val canvas = Canvas(bitmap)
 
             // Background
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -119,7 +152,8 @@ object LocalMediaExporter {
             drawWrappedText(canvas, session.title.ifBlank { "Road Trip Story" }, 88f, 130f, width - 176, titlePaint, 2)
 
             val dateStr = SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(session.startedAt))
-            val stats = "$dateStr  ·  ${String.format(Locale.US, "%.1f", session.totalDistanceKm)} km  ·  ${session.durationMinutes} min  ·  ${moments.size} stops"
+            val stopWord = if (moments.size == 1) "stop" else "stops"
+            val stats = "$dateStr  ·  ${String.format(Locale.US, "%.1f", session.totalDistanceKm)} km  ·  ${session.durationMinutes} min  ·  ${moments.size} $stopWord"
             val metaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xFFD6E6E8.toInt()
                 textSize = 28f
@@ -182,14 +216,21 @@ object LocalMediaExporter {
             }
             drawWrappedText(canvas, scriptText, 84f, 1628f, width - 168, bodyPaint, 6)
 
-            val outFile = File(storiesDir(context), "roam_collage_${session.id}_${System.currentTimeMillis()}.png")
             FileOutputStream(outFile).use { fos ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos)
             }
-            bitmap.recycle()
+            } finally {
+                bitmap.recycle()
+            }
 
             saveToMediaStoreImage(context, outFile, "RoamScout_${session.id}_Collage.png")
             outFile
+        }.onFailure {
+            runCatching {
+                storiesDir(context).listFiles()
+                    ?.filter { it.name.startsWith("roam_collage_${session.id}_") && it.length() < 1024L }
+                    ?.forEach { f -> f.delete() }
+            }
         }
     }
 
@@ -250,11 +291,14 @@ object LocalMediaExporter {
 
                 fun drain(endOfStream: Boolean) {
                     if (endOfStream) codec.signalEndOfInputStream()
+                    var eosWaits = 0
                     while (true) {
                         val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                         when {
                             outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                                 if (!endOfStream) break
+                                eosWaits++
+                                if (eosWaits > 150) break // Prevent infinite hang on buggy encoders
                             }
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 if (!muxerStarted) {
@@ -301,6 +345,7 @@ object LocalMediaExporter {
 
                 // 1. Intro Scene
                 for (i in 0 until introFrames) {
+                    coroutineContext.ensureActive()
                     val t = i.toFloat() / introFrames.coerceAtLeast(1)
                     renderFrame("Rendering title intro...") { c ->
                         drawVideoBackground(c, width, height, 0xFF0A1D24.toInt(), 0xFF154247.toInt())
@@ -332,6 +377,7 @@ object LocalMediaExporter {
 
                 // 2. Animated Route Scene
                 for (i in 0 until routeFrames) {
+                    coroutineContext.ensureActive()
                     val t = i.toFloat() / (routeFrames - 1).coerceAtLeast(1)
                     renderFrame("Animating route map...") { c ->
                         drawVideoBackground(c, width, height, 0xFF0E2329.toInt(), 0xFF1A3A40.toInt())
@@ -351,6 +397,7 @@ object LocalMediaExporter {
                     val bmp = momentBitmaps.getOrNull(idx)
                     val subtitle = if (moment.note.isNotBlank()) moment.note else moment.subType.ifBlank { "Recorded stop along your route" }
                     for (f in 0 until momentFramesEach) {
+                        coroutineContext.ensureActive()
                         val t = f.toFloat() / momentFramesEach.coerceAtLeast(1)
                         renderFrame("Rendering stop ${idx + 1}/${selectedMoments.size}...") { c ->
                             drawVideoBackground(c, width, height, 0xFF112028.toInt(), 0xFF1F3840.toInt())
@@ -413,6 +460,7 @@ object LocalMediaExporter {
 
                 // 4. Outro Scene
                 for (i in 0 until outroFrames) {
+                    coroutineContext.ensureActive()
                     renderFrame("Finalizing trip video...") { c ->
                         drawVideoBackground(c, width, height, 0xFF0A1D24.toInt(), 0xFF1A4346.toInt())
                         val big = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -422,7 +470,8 @@ object LocalMediaExporter {
                             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                         }
                         c.drawText("Journey Complete", width / 2f, 250f, big)
-                        val stats = "${String.format(Locale.US, "%.1f", session.totalDistanceKm)} km  ·  ${session.durationMinutes} min  ·  ${moments.size} moments"
+                        val momentWord = if (moments.size == 1) "moment" else "moments"
+                        val stats = "${String.format(Locale.US, "%.1f", session.totalDistanceKm)} km  ·  ${session.durationMinutes} min  ·  ${moments.size} $momentWord"
                         val pStats = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                             color = 0xFF7BE3D9.toInt()
                             textSize = 34f
@@ -450,11 +499,18 @@ object LocalMediaExporter {
             }
 
             if (!outFile.exists() || outFile.length() < 1024L) {
+                runCatching { outFile.delete() }
                 error("Video encoder produced an empty output file.")
             }
             saveToMediaStoreVideo(context, outFile, "RoamScout_${session.id}_Story.mp4")
             onProgress(1f, "Video story ready!")
             outFile
+        }.onFailure {
+            runCatching {
+                storiesDir(context).listFiles()
+                    ?.filter { it.name.startsWith("roam_story_${session.id}_") && it.length() < 1024L }
+                    ?.forEach { f -> f.delete() }
+            }
         }
     }
 
@@ -495,11 +551,11 @@ object LocalMediaExporter {
             canvas.drawLine(rect.left + 20f, y, rect.right - 20f, y, grid)
         }
 
-        val coords = if (points.size >= 2) {
+        val coords = (if (points.size >= 2) {
             points.map { it.lat to it.lon }
         } else {
             moments.map { it.lat to it.lon }
-        }
+        }).filter { (lat, lon) -> lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0 }
 
         if (coords.isEmpty()) {
             val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -508,6 +564,24 @@ object LocalMediaExporter {
                 textAlign = Paint.Align.CENTER
             }
             canvas.drawText("Route path will appear as GPS points are recorded", rect.centerX(), rect.centerY(), txt)
+            return
+        }
+
+        if (coords.size == 1) {
+            val m = moments.firstOrNull()
+            val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = if (m != null) categoryColorInt(m.category) else 0xFF7BE3D9.toInt() }
+            val cx = rect.centerX()
+            val cy = rect.centerY() - 12f
+            canvas.drawCircle(cx, cy, 18f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33FFFFFF })
+            canvas.drawCircle(cx, cy, 13f, ring)
+            canvas.drawCircle(cx, cy, 9f, dot)
+            val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFCFD8DC.toInt()
+                textSize = 24f
+                textAlign = Paint.Align.CENTER
+            }
+            canvas.drawText(m?.placeName ?: "1 stop logged", cx, cy + 48f, txt)
             return
         }
 
@@ -541,7 +615,9 @@ object LocalMediaExporter {
         }
 
         val visibleMoments = (moments.size * progress).toInt().coerceIn(0, moments.size)
-        moments.take(visibleMoments.coerceAtLeast(if (progress >= 0.99f) moments.size else 0)).forEach { m ->
+        moments.take(visibleMoments.coerceAtLeast(if (progress >= 0.99f) moments.size else 0))
+            .filter { it.lat.isFinite() && it.lon.isFinite() && it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
+            .forEach { m ->
             val mx = toX(m.lon)
             val my = toY(m.lat)
             val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -581,16 +657,18 @@ object LocalMediaExporter {
         }
         canvas.drawRoundRect(rect, 24f, 24f, scrim)
 
-        // Category pill
-        val pill = RectF(rect.left + 16f, rect.top + 16f, rect.left + 184f, rect.top + 56f)
-        val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = catColor }
-        canvas.drawRoundRect(pill, 12f, 12f, pillPaint)
+        // Category pill sized dynamically to prevent text clipping
+        val pillLabel = PlaceTypeVisuals.forPlace(moment.category, moment.subType).label.uppercase(Locale.US)
         val pillTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = 20f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        canvas.drawText(PlaceTypeVisuals.forPlace(moment.category, moment.subType).label.uppercase(Locale.US), pill.left + 14f, pill.top + 28f, pillTxt)
+        val pillWidth = (pillTxt.measureText(pillLabel) + 32f).coerceAtMost(rect.width() - 32f)
+        val pill = RectF(rect.left + 16f, rect.top + 16f, rect.left + 16f + pillWidth, rect.top + 56f)
+        val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = catColor }
+        canvas.drawRoundRect(pill, 12f, 12f, pillPaint)
+        canvas.drawText(pillLabel, pill.left + 16f, pill.top + 28f, pillTxt)
 
         val namePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -634,6 +712,7 @@ object LocalMediaExporter {
         if (text.isBlank() || maxWidth <= 0) return
         val layout = StaticLayout.Builder.obtain(text, 0, text.length, paint, maxWidth)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(6f, 1.28f)
             .setMaxLines(maxLines)
             .setEllipsize(android.text.TextUtils.TruncateAt.END)
             .build()
@@ -645,50 +724,64 @@ object LocalMediaExporter {
 
     private fun saveToMediaStoreImage(context: Context, file: File, displayName: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/RoamScout")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull() ?: return
         runCatching {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/RoamScout")
-            }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { it.copyTo(out) }
-                }
-            }
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: error("Null MediaStore stream")
+            val ready = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            context.contentResolver.update(uri, ready, null, null)
+        }.onFailure {
+            runCatching { context.contentResolver.delete(uri, null, null) }
         }
     }
 
     private fun saveToMediaStoreVideo(context: Context, file: File, displayName: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/RoamScout")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull() ?: return
         runCatching {
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/RoamScout")
-            }
-            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { it.copyTo(out) }
-                }
-            }
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { it.copyTo(out) }
+            } ?: error("Null MediaStore stream")
+            val ready = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            context.contentResolver.update(uri, ready, null, null)
+        }.onFailure {
+            runCatching { context.contentResolver.delete(uri, null, null) }
         }
     }
 
-    fun shareFile(context: Context, file: File, mimeType: String, title: String) {
-        if (!file.exists()) return
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, title)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(intent, title).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(chooser)
+    fun shareFile(context: Context, file: File, mimeType: String, title: String): Boolean {
+        if (!file.exists()) return false
+        return runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                clipData = android.content.ClipData.newUri(context.contentResolver, title, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(intent, title).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            true
+        }.getOrDefault(false)
     }
 }

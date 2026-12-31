@@ -15,6 +15,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,21 +24,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.RotateLeft
+import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Directions
-import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.RotateLeft
-import androidx.compose.material.icons.rounded.RotateRight
 import androidx.compose.material.icons.rounded.SatelliteAlt
 import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.WifiOff
@@ -55,7 +60,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -100,7 +104,7 @@ data class StreetViewTarget(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun StreetViewExplorerSheet(
@@ -124,9 +128,9 @@ fun StreetViewExplorerSheet(
 
     var headingDeg by remember(active.id) { mutableIntStateOf(0) }
     var useAerialMode by remember(isOffline) { mutableStateOf(isOffline) }
-    var isLoading by remember { mutableStateOf(!isOffline) }
-    var panoError by remember { mutableStateOf<String?>(null) }
-    var reloadNonce by remember { mutableIntStateOf(0) }
+    var isLoading by remember(active.id) { mutableStateOf(!isOffline) }
+    var panoError by remember(active.id) { mutableStateOf<String?>(null) }
+    var reloadNonce by remember(active.id) { mutableIntStateOf(0) }
 
     val panoSrc = remember(active.lat, active.lon, headingDeg) {
         String.format(
@@ -173,13 +177,14 @@ fun StreetViewExplorerSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        dragHandle = null
+        sheetState = sheetState
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // Header
@@ -220,9 +225,10 @@ fun StreetViewExplorerSheet(
             }
 
             // Mode switcher: Live Street View vs Aerial Z18 Detail
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 FilterChip(
                     selected = !useAerialMode && !isOffline,
@@ -240,7 +246,7 @@ fun StreetViewExplorerSheet(
                 FilterChip(
                     selected = useAerialMode || isOffline,
                     onClick = { useAerialMode = true },
-                    label = { Text("Aerial Z18 Detail") },
+                    label = { Text(if (isOffline) "Offline Aerial" else "Aerial Z18 Detail") },
                     leadingIcon = { Icon(Icons.Rounded.SatelliteAlt, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
@@ -410,7 +416,7 @@ fun StreetViewExplorerSheet(
                     onClick = { headingDeg = (headingDeg - 45 + 360) % 360 },
                     modifier = Modifier.testTag("sv_rotate_left")
                 ) {
-                    Icon(Icons.Rounded.RotateLeft, contentDescription = "Rotate left 45 degrees")
+                    Icon(Icons.AutoMirrored.Rounded.RotateLeft, contentDescription = "Rotate left 45 degrees")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("N" to 0, "E" to 90, "S" to 180, "W" to 270).forEach { (lbl, deg) ->
@@ -426,7 +432,7 @@ fun StreetViewExplorerSheet(
                     onClick = { headingDeg = (headingDeg + 45) % 360 },
                     modifier = Modifier.testTag("sv_rotate_right")
                 ) {
-                    Icon(Icons.Rounded.RotateRight, contentDescription = "Rotate right 45 degrees")
+                    Icon(Icons.AutoMirrored.Rounded.RotateRight, contentDescription = "Rotate right 45 degrees")
                 }
             }
 
@@ -513,7 +519,7 @@ fun StreetViewExplorerSheet(
                         .heightIn(min = 48.dp)
                         .testTag("sv_open_gmaps_pano_button")
                 ) {
-                    Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Full Street View")
                 }
@@ -601,7 +607,7 @@ private fun AerialDetailPreview(
                 .padding(10.dp)
         ) {
             Text(
-                "GOOGLE SATELLITE · Z18",
+                if (isOffline) "OFFLINE · NO LIVE AERIAL" else "GOOGLE SATELLITE · Z18",
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                 color = Color(0xFF7BE3D9),
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)

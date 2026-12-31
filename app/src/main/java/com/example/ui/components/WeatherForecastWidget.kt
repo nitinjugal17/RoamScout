@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -63,6 +65,10 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -71,6 +77,7 @@ import kotlin.math.roundToInt
  * Compact 5-day offline-cached weather forecast card for the Trip Dashboard.
  * Lets travelers tap any day to read outdoor sightseeing & dining tips.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WeatherForecastWidget(
     areaLabel: String,
@@ -104,9 +111,9 @@ fun WeatherForecastWidget(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         Text(
                             text = "5-Day Weather",
@@ -116,7 +123,7 @@ fun WeatherForecastWidget(
                         )
                         if (forecastDays.isNotEmpty()) {
                             Surface(
-                                color = if (isOffline) WarningGoldContainer else PositiveEmeraldContainer,
+                                color = if (isOffline) warningContainerColor() else positiveContainerColor(),
                                 shape = RoundedCornerShape(6.dp)
                             ) {
                                 Row(
@@ -127,13 +134,13 @@ fun WeatherForecastWidget(
                                     Icon(
                                         imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.Rounded.OfflinePin,
                                         contentDescription = null,
-                                        tint = if (isOffline) WarningGold else PositiveEmerald,
+                                        tint = if (isOffline) warningContentColor() else positiveContentColor(),
                                         modifier = Modifier.size(11.dp)
                                     )
                                     Text(
                                         text = if (isOffline) "Offline cache" else "Cached",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (isOffline) WarningGold else PositiveEmerald
+                                        color = if (isOffline) warningContentColor() else positiveContentColor()
                                     )
                                 }
                             }
@@ -277,7 +284,8 @@ fun WeatherForecastWidget(
                                         text = "${WeatherClient.formatTemp(day.tempMaxC, useFahrenheit)}/${WeatherClient.formatTemp(day.tempMinC, useFahrenheit)}",
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2
                                     )
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -307,8 +315,7 @@ fun WeatherForecastWidget(
                     selectedDay?.let { day ->
                         Spacer(Modifier.height(10.dp))
                         Surface(
-                            color = if (day.isOutdoorIdeal) PositiveEmeraldContainer.copy(alpha = 0.75f)
-                            else WarningGoldContainer.copy(alpha = 0.75f),
+                            color = if (day.isOutdoorIdeal) positiveContainerColor() else warningContainerColor(),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -326,7 +333,7 @@ fun WeatherForecastWidget(
                                     Text(
                                         text = "${formatLongDayLabel(day.dateIso, safeSelectedIdx)} · ${day.conditionLabel}",
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = if (day.isOutdoorIdeal) PositiveEmerald else WarningGold
+                                        color = if (day.isOutdoorIdeal) positiveContentColor() else warningContentColor()
                                     )
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,

@@ -29,10 +29,27 @@ object GoogleMapsIntentHelper {
 
     private val redirectClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(6, TimeUnit.SECONDS)
             .readTimeout(6, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                var req = chain.request()
+                var resp = chain.proceed(req)
+                var hops = 0
+                while (resp.isRedirect && hops < 5) {
+                    val loc = resp.header("Location")?.trim().orEmpty()
+                    val resolved = req.url.resolve(loc)?.toString().orEmpty()
+                    if (resolved.isBlank() || !isAllowedMapsRedirectUrl(resolved)) {
+                        return@addInterceptor resp
+                    }
+                    resp.close()
+                    req = req.newBuilder().url(resolved).build()
+                    resp = chain.proceed(req)
+                    hops++
+                }
+                resp
+            }
             .build()
     }
 
@@ -50,6 +67,7 @@ object GoogleMapsIntentHelper {
         lat: Double,
         lon: Double
     ) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
         val label = listOf(name, address).filter { it.isNotBlank() }.joinToString(" ").trim()
         val encodedLabel = Uri.encode(label.ifBlank { name })
         val geoUri = Uri.parse(
@@ -62,8 +80,11 @@ object GoogleMapsIntentHelper {
         val opened = runCatching { context.startActivity(appIntent) }.isSuccess
         if (opened) return
 
-        // Fallback to any map handler or Google Maps web URL
-        val webUri = Uri.parse("https://www.google.com/maps/search/?api=1&query=$encodedLabel")
+        // Fallback to any map handler or Google Maps web URL (include coordinates so ambiguous names still pinpoint correctly)
+        val queryParam = if (lat.isFinite() && lon.isFinite()) {
+            String.format(Locale.US, "%.5f,%.5f", lat, lon)
+        } else encodedLabel
+        val webUri = Uri.parse("https://www.google.com/maps/search/?api=1&query=$queryParam")
         val fallback = Intent(Intent.ACTION_VIEW, webUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -76,6 +97,7 @@ object GoogleMapsIntentHelper {
         lat: Double,
         lon: Double
     ) {
+        if (!lat.isFinite() || !lon.isFinite()) return
         val navUri = Uri.parse(String.format(Locale.US, "google.navigation:q=%.5f,%.5f", lat, lon))
         val navIntent = Intent(Intent.ACTION_VIEW, navUri).apply {
             setPackage(GOOGLE_MAPS_PACKAGE)
@@ -85,7 +107,7 @@ object GoogleMapsIntentHelper {
         if (opened) return
 
         val webDir = Uri.parse(
-            String.format(Locale.US, "https://www.google.com/maps/dir/?api=1&destination=%.5f,%.5f&destination_place_id=&travelmode=walking", lat, lon)
+            String.format(Locale.US, "https://www.google.com/maps/dir/?api=1&destination=%.5f,%.5f&travelmode=walking", lat, lon)
         )
         runCatching {
             context.startActivity(Intent(Intent.ACTION_VIEW, webDir).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -98,6 +120,7 @@ object GoogleMapsIntentHelper {
         lon: Double,
         headingDeg: Int = 0
     ) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
         val h = ((headingDeg % 360) + 360) % 360
         val panoUri = Uri.parse(
             String.format(Locale.US, "google.streetview:cbll=%.6f,%.6f&cbp=1,%d,,0,0", lat, lon, h)
@@ -158,7 +181,7 @@ object GoogleMapsIntentHelper {
 
         // If payload contains a short Google Maps link (maps.app.goo.gl / goo.gl/maps), resolve redirect
         val urlMatch = Regex("""https?://\S+""").find(rawPayload)?.value
-        if (urlMatch != null && (urlMatch.contains("goo.gl") || urlMatch.contains("google.com/maps") || urlMatch.contains("maps.google"))) {
+        if (urlMatch != null && isAllowedMapsRedirectUrl(urlMatch)) {
             val resolvedUrl = resolveRedirectUrl(urlMatch)
             if (resolvedUrl != null) {
                 parseTextForLocation(resolvedUrl)?.let { parsed ->
@@ -175,7 +198,23 @@ object GoogleMapsIntentHelper {
         return parseTextForLocation(rawPayload)
     }
 
+    internal fun isAllowedMapsRedirectUrl(rawUrl: String): Boolean {
+        val uri = runCatching { java.net.URI(rawUrl.trim()) }.getOrNull() ?: return false
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        val host = uri.host?.lowercase(Locale.US) ?: return false
+        val path = uri.rawPath.orEmpty().lowercase(Locale.US)
+        if (host == "maps.app.goo.gl") return true
+        if (host == "goo.gl") return path.startsWith("/maps")
+        val isGoogleDomain = host == "google.com" ||
+            host == "www.google.com" ||
+            host == "maps.google.com" ||
+            Regex("""^(maps\.|www\.)?google\.[a-z]{2,3}(\.[a-z]{2})?$""").matches(host)
+        if (!isGoogleDomain) return false
+        return host.startsWith("maps.") || path.startsWith("/maps")
+    }
+
     private suspend fun resolveRedirectUrl(shortUrl: String): String? = withContext(Dispatchers.IO) {
+        if (!isAllowedMapsRedirectUrl(shortUrl)) return@withContext null
         runCatching {
             val req = Request.Builder()
                 .url(shortUrl)
@@ -183,7 +222,10 @@ object GoogleMapsIntentHelper {
                 .get()
                 .build()
             redirectClient.newCall(req).execute().use { resp ->
-                resp.request.url.toString()
+                val finalUrl = resp.request.url
+                if (!finalUrl.isHttps) return@use null
+                val finalStr = finalUrl.toString()
+                if (isAllowedMapsRedirectUrl(finalStr)) finalStr else null
             }
         }.getOrNull()
     }
@@ -191,15 +233,26 @@ object GoogleMapsIntentHelper {
     internal fun parseTextForLocation(raw: String): SharedMapsLocation? {
         val text = raw.trim()
 
-        // 1. geo:lat,lon?q=lat,lon(Label) or geo:lat,lon
-        val geoMatch = Regex("""geo:(-?\d+\.\d+),(-?\d+\.\d+)(?:\?[^#\s]*)?""", RegexOption.IGNORE_CASE).find(text)
+        // 1. geo:lat,lon?q=lat,lon(Label) or geo:0,0?q=lat,lon(Label)
+        val geoMatch = Regex("""geo:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)(?:\?[^#\s]*)?""", RegexOption.IGNORE_CASE).find(text)
         if (geoMatch != null) {
-            val lat = geoMatch.groupValues[1].toDoubleOrNull()
-            val lon = geoMatch.groupValues[2].toDoubleOrNull()
+            val baseLat = geoMatch.groupValues[1].toDoubleOrNull()
+            val baseLon = geoMatch.groupValues[2].toDoubleOrNull()
             val labelMatch = Regex("""\(([^)]+)\)""").find(text)
             val label = labelMatch?.groupValues?.get(1)?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            if (lat != null && lon != null && isValidCoord(lat, lon)) {
-                return SharedMapsLocation(lat, lon, label?.takeIf { it.isNotBlank() }, text)
+            val queryCoordMatch = Regex("""[?&]q=(-?\d+(?:\.\d+)?)(?:%2C|,)\s*(-?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE).find(text)
+            val qLat = queryCoordMatch?.groupValues?.get(1)?.toDoubleOrNull()
+            val qLon = queryCoordMatch?.groupValues?.get(2)?.toDoubleOrNull()
+            // Google Maps frequently shares geo:0,0?q=ACTUAL_LAT,ACTUAL_LON(Name)
+            val isNullIsland = baseLat == 0.0 && baseLon == 0.0
+            if (isNullIsland && qLat != null && qLon != null && isValidCoord(qLat, qLon)) {
+                return SharedMapsLocation(qLat, qLon, label?.takeIf { it.isNotBlank() }, text)
+            }
+            if (!isNullIsland && baseLat != null && baseLon != null && isValidCoord(baseLat, baseLon)) {
+                return SharedMapsLocation(baseLat, baseLon, label?.takeIf { it.isNotBlank() }, text)
+            }
+            if (!label.isNullOrBlank()) {
+                return SharedMapsLocation(null, null, label, text)
             }
         }
 
@@ -263,6 +316,6 @@ object GoogleMapsIntentHelper {
     }
 
     private fun isValidCoord(lat: Double, lon: Double): Boolean {
-        return lat in -90.0..90.0 && lon in -180.0..180.0
+        return lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
     }
 }

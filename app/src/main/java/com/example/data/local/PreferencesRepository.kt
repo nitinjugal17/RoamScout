@@ -82,6 +82,12 @@ class PreferencesRepository(private val context: Context) {
         val TOUR_SHOW_PARKING = booleanPreferencesKey("tour_show_parking")
         val OLLAMA_ENDPOINT = stringPreferencesKey("ollama_endpoint")
         val OLLAMA_MODEL_NAME = stringPreferencesKey("ollama_model_name")
+        val TOLL_AUTO_ADD = booleanPreferencesKey("toll_auto_add_enabled")
+        val TOLL_VEHICLE_CLASS = stringPreferencesKey("toll_vehicle_class")
+        val TOLL_TRIGGER_RADIUS_M = intPreferencesKey("toll_trigger_radius_m")
+        val TOLL_COOLDOWN_MIN = intPreferencesKey("toll_cooldown_min")
+        val TOLL_FALLBACK_FEE_USD = doublePreferencesKey("toll_fallback_fee_usd")
+        val TOLL_NOTIFY_APPROACH = booleanPreferencesKey("toll_notify_approach")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.roamDataStore.data
@@ -147,7 +153,13 @@ class PreferencesRepository(private val context: Context) {
                 tourShowMedical = p[Keys.TOUR_SHOW_MEDICAL] ?: true,
                 tourShowParking = p[Keys.TOUR_SHOW_PARKING] ?: true,
                 ollamaEndpoint = p[Keys.OLLAMA_ENDPOINT] ?: "",
-                ollamaModelName = p[Keys.OLLAMA_MODEL_NAME] ?: "llama3.2:1b"
+                ollamaModelName = p[Keys.OLLAMA_MODEL_NAME] ?: "llama3.2:1b",
+                tollAutoAddEnabled = p[Keys.TOLL_AUTO_ADD] ?: true,
+                tollVehicleClass = p[Keys.TOLL_VEHICLE_CLASS] ?: "CAR",
+                tollTriggerRadiusMeters = (p[Keys.TOLL_TRIGGER_RADIUS_M] ?: 180).coerceIn(80, 500),
+                tollCooldownMinutes = (p[Keys.TOLL_COOLDOWN_MIN] ?: 15).coerceIn(5, 120),
+                tollFallbackFeeUsd = (p[Keys.TOLL_FALLBACK_FEE_USD] ?: 3.50).coerceIn(0.25, 100.0),
+                tollNotifyOnApproach = p[Keys.TOLL_NOTIFY_APPROACH] ?: true
             )
         }
 
@@ -156,11 +168,15 @@ class PreferencesRepository(private val context: Context) {
     suspend fun setThemeMode(mode: AppThemeMode) = edit { it[Keys.THEME_MODE] = mode.name }
     suspend fun setDistanceUnit(unit: DistanceUnit) = edit { it[Keys.DISTANCE_UNIT] = unit.name }
     suspend fun setCenter(lat: Double, lon: Double, label: String) = edit {
-        it[Keys.CENTER_LAT] = lat
-        it[Keys.CENTER_LON] = lon
+        if (lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0) {
+            it[Keys.CENTER_LAT] = lat
+            it[Keys.CENTER_LON] = lon
+        }
         it[Keys.CENTER_LABEL] = label
     }
-    suspend fun setRadiusKm(km: Double) = edit { it[Keys.RADIUS_KM] = km.coerceIn(0.5, 15.0) }
+    suspend fun setRadiusKm(km: Double) = edit {
+        if (km.isFinite()) it[Keys.RADIUS_KM] = km.coerceIn(0.5, 15.0)
+    }
     suspend fun setApproximateOnly(enabled: Boolean) = edit { it[Keys.APPROX_ONLY] = enabled }
     suspend fun setAutoDiscover(enabled: Boolean) = edit { it[Keys.AUTO_DISCOVER] = enabled }
     suspend fun setAutoSummarize(enabled: Boolean) = edit { it[Keys.AUTO_SUMMARIZE] = enabled }
@@ -212,19 +228,22 @@ class PreferencesRepository(private val context: Context) {
     }
     suspend fun setLlmBackend(backend: LlmBackend) = edit { it[Keys.LLM_BACKEND] = backend.name }
     suspend fun setLlmMaxTokens(tokens: Int) = edit { it[Keys.LLM_MAX_TOKENS] = tokens.coerceIn(128, 1024) }
-    suspend fun setLlmTemperature(temp: Float) = edit { it[Keys.LLM_TEMPERATURE] = temp.coerceIn(0f, 1f) }
+    suspend fun setLlmTemperature(temp: Float) = edit {
+        if (temp.isFinite()) it[Keys.LLM_TEMPERATURE] = temp.coerceIn(0f, 1f)
+    }
     suspend fun setLlmDownloadUrl(url: String) = edit { it[Keys.LLM_DOWNLOAD_URL] = url.trim() }
 
     suspend fun setTileCacheQuotaMb(mb: Int) = edit { it[Keys.TILE_CACHE_QUOTA_MB] = mb.coerceIn(50, 2000) }
     suspend fun setCacheZoomRange(minZ: Int, maxZ: Int) = edit {
-        it[Keys.CACHE_MIN_ZOOM] = minZ.coerceIn(10, 15)
-        it[Keys.CACHE_MAX_ZOOM] = maxZ.coerceIn(minZ + 1, 17)
+        val safeMin = minZ.coerceIn(10, 15)
+        it[Keys.CACHE_MIN_ZOOM] = safeMin
+        it[Keys.CACHE_MAX_ZOOM] = maxZ.coerceIn(safeMin + 1, 17)
     }
     suspend fun setHomeCurrencyCode(code: String) = edit {
         it[Keys.HOME_CURRENCY_CODE] = code.trim().uppercase().ifBlank { "USD" }
     }
     suspend fun setDailySpendingLimit(limit: Double) = edit {
-        it[Keys.DAILY_SPENDING_LIMIT] = limit.coerceAtLeast(0.0)
+        if (limit.isFinite()) it[Keys.DAILY_SPENDING_LIMIT] = limit.coerceAtLeast(0.0)
     }
     suspend fun setBaseLanguageCode(code: String) = edit {
         it[Keys.BASE_LANGUAGE_CODE] = code.trim().lowercase().ifBlank { "system" }
@@ -234,7 +253,9 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun setTourModeEnabled(enabled: Boolean) = edit { it[Keys.TOUR_MODE_ENABLED] = enabled }
-    suspend fun setTourAutoScanKm(km: Double) = edit { it[Keys.TOUR_AUTO_SCAN_KM] = km.coerceIn(0.3, 5.0) }
+    suspend fun setTourAutoScanKm(km: Double) = edit {
+        if (km.isFinite()) it[Keys.TOUR_AUTO_SCAN_KM] = km.coerceIn(0.3, 5.0)
+    }
     suspend fun setTourBreakIntervalMin(min: Int) = edit { it[Keys.TOUR_BREAK_INTERVAL_MIN] = min.coerceIn(20, 240) }
     suspend fun setTourKeepLiveOnly(enabled: Boolean) = edit { it[Keys.TOUR_KEEP_LIVE_ONLY] = enabled }
     suspend fun setTourAutoClearOnStop(enabled: Boolean) = edit { it[Keys.TOUR_AUTO_CLEAR_ON_STOP] = enabled }
@@ -248,6 +269,14 @@ class PreferencesRepository(private val context: Context) {
         it[Keys.OLLAMA_ENDPOINT] = endpoint.trim()
         it[Keys.OLLAMA_MODEL_NAME] = modelName.trim().ifBlank { "llama3.2:1b" }
     }
+    suspend fun setTollAutoAddEnabled(enabled: Boolean) = edit { it[Keys.TOLL_AUTO_ADD] = enabled }
+    suspend fun setTollVehicleClass(code: String) = edit { it[Keys.TOLL_VEHICLE_CLASS] = code.trim().uppercase().ifBlank { "CAR" } }
+    suspend fun setTollTriggerRadiusMeters(meters: Int) = edit { it[Keys.TOLL_TRIGGER_RADIUS_M] = meters.coerceIn(80, 500) }
+    suspend fun setTollCooldownMinutes(min: Int) = edit { it[Keys.TOLL_COOLDOWN_MIN] = min.coerceIn(5, 120) }
+    suspend fun setTollFallbackFeeUsd(amountUsd: Double) = edit {
+        if (amountUsd.isFinite()) it[Keys.TOLL_FALLBACK_FEE_USD] = amountUsd.coerceIn(0.25, 100.0)
+    }
+    suspend fun setTollNotifyOnApproach(enabled: Boolean) = edit { it[Keys.TOLL_NOTIFY_APPROACH] = enabled }
 
     private suspend fun edit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         context.roamDataStore.edit(block)

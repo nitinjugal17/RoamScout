@@ -25,27 +25,31 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.EditLocationAlt
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LocalGasStation
 import androidx.compose.material.icons.rounded.Museum
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Restaurant
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Streetview
 import androidx.compose.material.icons.rounded.Traffic
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalIconButton
@@ -65,6 +69,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,15 +83,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.CurrencyRateEntity
 import com.example.data.local.PlaceEntity
+import com.example.data.local.TollCheckpointEntity
 import com.example.data.model.AppPreferences
 import com.example.data.model.NetworkStatus
 import com.example.data.model.TileCacheProgress
 import com.example.data.remote.GoogleMapsIntentHelper
 import com.example.data.remote.MapLayerType
+import com.example.data.tour.MasterSuggestion
 import com.example.ui.Formatters
 import com.example.ui.components.GoogleMapsComposeView
 import com.example.ui.components.GoogleMapsEmbedView
+import com.example.ui.components.LiveMapPinPopupCard
+import com.example.ui.components.LiveNearbyRadarView
+import com.example.ui.components.MapLabelMode
+import com.example.ui.components.MasterSuggestionChipCard
 import com.example.ui.components.PlacePhotoThumbnail
 import com.example.ui.components.PlaceTypeBadge
 import com.example.ui.components.PlaceTypeVisuals
@@ -119,22 +131,42 @@ fun MapScreen(
     onUseRecentLocation: () -> Unit,
     onCacheAreaOffline: () -> Unit,
     onOpenPlace: (String) -> Unit,
+    onOpenTourMode: () -> Unit = {},
+    onOpenTools: () -> Unit = {},
+    tourModeActive: Boolean = false,
+    tolls: List<TollCheckpointEntity> = emptyList(),
+    masterSuggestions: List<MasterSuggestion> = emptyList(),
+    liveLat: Double? = null,
+    liveLon: Double? = null,
+    headingDeg: Float? = null,
+    breadcrumbs: List<Pair<Double, Double>> = emptyList(),
+    rateMap: Map<String, CurrencyRateEntity> = emptyMap(),
+    onToggleSave: ((String, Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
 
     val hasMapsSdkKey = remember { isMapsSdkKeyConfigured() }
+    var usePinRadar by rememberSaveable { mutableStateOf(!hasMapsSdkKey) }
     var activeLayer by remember { mutableStateOf(MapLayerType.ROAD) }
     var currentZoom by remember { mutableIntStateOf(14) }
     var trafficEnabled by remember { mutableStateOf(false) }
     var showKeyNotice by remember { mutableStateOf(!hasMapsSdkKey) }
     var selectedPlace by remember { mutableStateOf<PlaceEntity?>(null) }
+    var selectedToll by remember { mutableStateOf<TollCheckpointEntity?>(null) }
     var radiusSlider by remember(prefs.radiusKm) { mutableFloatStateOf(prefs.radiusKm.toFloat()) }
     var showRadiusPanel by remember { mutableStateOf(false) }
     var streetViewTarget by remember { mutableStateOf<StreetViewTarget?>(null) }
     var selectedCategories by remember { mutableStateOf(emptySet<String>()) }
     var onlyBookmarkedItinerary by remember { mutableStateOf(false) }
+    val originLat = liveLat ?: prefs.centerLat
+    val originLon = liveLon ?: prefs.centerLon
+    val suggestionIds = remember(masterSuggestions) { masterSuggestions.map { it.id }.toSet() }
+    val selectedSuggestion = remember(selectedPlace, selectedToll, masterSuggestions) {
+        val targetId = selectedToll?.let { "toll_${it.id}" } ?: selectedPlace?.id
+        targetId?.let { id -> masterSuggestions.firstOrNull { it.id == id } }
+    }
 
     val isFilterActive = selectedCategories.isNotEmpty() || onlyBookmarkedItinerary
 
@@ -182,7 +214,8 @@ fun MapScreen(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isSplitPane = maxWidth >= 700.dp
+        val isSplitPane = maxWidth >= 640.dp
+        val isShortHeight = maxHeight < 480.dp
 
         Row(modifier = Modifier.fillMaxSize()) {
         Box(
@@ -205,7 +238,9 @@ fun MapScreen(
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(24.dp),
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -267,6 +302,37 @@ fun MapScreen(
                     }
                 }
             }
+        } else if (usePinRadar) {
+            LiveNearbyRadarView(
+                originLat = originLat,
+                originLon = originLon,
+                places = visiblePlaces,
+                tolls = tolls,
+                breadcrumbs = breadcrumbs,
+                selectedId = selectedToll?.let { "toll_${it.id}" } ?: selectedPlace?.id,
+                radiusKm = radiusSlider.toDouble().coerceAtLeast(1.5),
+                distanceUnit = prefs.distanceUnit,
+                headingDeg = headingDeg,
+                topOverlayPadding = 172.dp,
+                bottomOverlayPadding = if (selectedPlace != null || selectedToll != null) 140.dp else 56.dp,
+                labelMode = MapLabelMode.SMART,
+                suggestionIds = suggestionIds,
+                rateMap = rateMap,
+                isLiveGps = liveLat != null && liveLon != null,
+                onSelectItem = { item ->
+                    if (item.isToll) {
+                        selectedPlace = null
+                        val tid = item.id.removePrefix("toll_").toLongOrNull()
+                        selectedToll = tolls.firstOrNull { it.id == tid }
+                    } else {
+                        selectedToll = null
+                        selectedPlace = visiblePlaces.firstOrNull { it.id == item.id }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("map_pin_radar_view")
+            )
         } else if (hasMapsSdkKey) {
             GoogleMapsComposeView(
                 centerLat = prefs.centerLat,
@@ -282,6 +348,7 @@ fun MapScreen(
                 selectedPlaceId = selectedPlace?.id,
                 onSelectPlace = { place ->
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    selectedToll = null
                     selectedPlace = place
                     currentZoom = 16
                 },
@@ -291,6 +358,10 @@ fun MapScreen(
                     onMoveCenter(lat, lon, String.format(Locale.US, "%.4f, %.4f", lat, lon))
                 },
                 onZoomChanged = { z -> currentZoom = z },
+                breadcrumbs = breadcrumbs,
+                tollCheckpoints = tolls,
+                suggestionIds = suggestionIds,
+                onOpenPlace = onOpenPlace,
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("google_maps_main_view")
@@ -364,7 +435,8 @@ fun MapScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Google Maps · ${activeLayer.label} · ${Formatters.distance(prefs.radiusKm, prefs.distanceUnit)}",
+                                text = if (usePinRadar) "Live Pin Radar · ${Formatters.distance(prefs.radiusKm, prefs.distanceUnit)}"
+                                else "Google Maps · ${activeLayer.label} · ${Formatters.distance(prefs.radiusKm, prefs.distanceUnit)}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -402,20 +474,69 @@ fun MapScreen(
                 ) {
                     Icon(Icons.Rounded.MyLocation, contentDescription = "Center on recent location")
                 }
+
+                FilledTonalIconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenTourMode()
+                    },
+                    modifier = Modifier.testTag("map_open_tour_button")
+                ) {
+                    Icon(
+                        Icons.Rounded.Route,
+                        contentDescription = "Open Live Tour Mode",
+                        tint = if (tourModeActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                FilledTonalIconButton(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenTools()
+                    },
+                    modifier = Modifier.testTag("map_tools_button")
+                ) {
+                    Icon(
+                        Icons.Rounded.Apps,
+                        contentDescription = "Tools & Settings"
+                    )
+                }
             }
 
-            // Google Maps Layer Selector Chips (Road / Satellite / Hybrid / Terrain)
+            // Google Maps Layer Selector Chips + Pin Radar toggle
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.testTag("map_layer_chips_row")
             ) {
+                item {
+                    FilterChip(
+                        selected = usePinRadar,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            usePinRadar = !usePinRadar
+                        },
+                        label = { Text(if (usePinRadar) "Pin Radar ON" else "Pin Radar") },
+                        leadingIcon = { Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                        elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            selectedContainerColor = MaterialTheme.colorScheme.secondary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onSecondary,
+                            selectedLeadingIconColor = MaterialTheme.colorScheme.onSecondary
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("map_pin_radar_toggle")
+                    )
+                }
                 items(MapLayerType.entries) { layer ->
-                    val isSelected = activeLayer == layer
+                    val isSelected = !usePinRadar && activeLayer == layer
                     FilterChip(
                         selected = isSelected,
                         onClick = {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            usePinRadar = false
                             activeLayer = layer
                         },
                         label = { Text(layer.shortLabel) },
@@ -527,8 +648,44 @@ fun MapScreen(
                             selectedLabelColor = Color.White,
                             selectedLeadingIconColor = Color.White
                         ),
-                        modifier = Modifier.heightIn(min = 48.dp)
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("map_filter_saved")
                     )
+                }
+            }
+
+            // Dismissible setup hint kept INSIDE top HUD column (only needed for embedded Google Maps without API key)
+            if (showKeyNotice && !usePinRadar && !networkStatus.effectiveOffline && !isShortHeight) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.96f),
+                    shape = RoundedCornerShape(14.dp),
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (usePinRadar) "Showing interactive pin radar with live popups."
+                            else "Showing embedded Google Maps. Toggle Pin Radar for clickable pins & popups, or add MAPS_API_KEY.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { showKeyNotice = false }) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss key notice",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -608,39 +765,6 @@ fun MapScreen(
             }
         }
 
-        // Dismissible setup hint when MAPS_API_KEY is not configured yet
-        if (showKeyNotice && !networkStatus.effectiveOffline) {
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.96f),
-                shape = RoundedCornerShape(14.dp),
-                shadowElevation = 4.dp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 186.dp, start = 14.dp, end = 14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = "Add MAPS_API_KEY in Secrets to enable native Maps Compose pins & layers.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = { showKeyNotice = false }) {
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "Dismiss key notice",
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-            }
-        }
-
         // Bottom interactive place carousel + selected place card / radius control
         Column(
             modifier = Modifier
@@ -675,10 +799,10 @@ fun MapScreen(
                         Slider(
                             value = radiusSlider,
                             onValueChange = { radiusSlider = it },
-                            valueRange = 1f..20f,
-                            steps = 18,
+                            valueRange = 0.5f..15f,
+                            steps = 28,
                             onValueChangeFinished = {
-                                onRadiusChange(radiusSlider.roundToInt().toDouble())
+                                onRadiusChange(radiusSlider.toDouble())
                             }
                         )
                         Row(
@@ -705,107 +829,26 @@ fun MapScreen(
                 }
             }
 
-            selectedPlace?.let { place ->
-                Card(
-                    shape = RoundedCornerShape(20.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .testTag("map_selected_place_card")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            PlacePhotoThumbnail(
-                                imageUrl = place.imageUrl,
-                                category = place.category,
-                                subType = place.subType,
-                                contentDescription = place.name,
-                                modifier = Modifier.size(60.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                PlaceTypeBadge(category = place.category, subType = place.subType, compact = true)
-                                Text(
-                                    text = place.name,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Star, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(14.dp))
-                                        Spacer(Modifier.width(2.dp))
-                                        Text(
-                                            if (place.googleRatingCount > 0) {
-                                                String.format(Locale.US, "%.1f (%,d)", place.ratingSignal, place.googleRatingCount)
-                                            } else {
-                                                String.format(Locale.US, "%.1f", place.ratingSignal)
-                                            },
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                    if (place.priceLevel.isNotBlank()) {
-                                        Text(
-                                            place.priceLevel,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.secondary
-                                        )
-                                    }
-                                    Text(
-                                        Formatters.distance(place.distanceKm, prefs.distanceUnit),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            IconButton(onClick = { selectedPlace = null }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Close place preview")
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = { onOpenPlace(place.id) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                            ) {
-                                Text("Details")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    GoogleMapsIntentHelper.openDirections(context, place.name, place.lat, place.lon)
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(Icons.Rounded.Directions, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Go")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    GoogleMapsIntentHelper.openPlaceOrArea(context, place.name, place.address, place.lat, place.lon)
-                                },
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open in Google Maps app", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
+            if (!isSplitPane && (selectedPlace != null || selectedToll != null)) {
+                Box(modifier = Modifier.padding(horizontal = 14.dp)) {
+                    LiveMapPinPopupCard(
+                        originLat = originLat,
+                        originLon = originLon,
+                        place = selectedPlace,
+                        toll = selectedToll,
+                        suggestion = selectedSuggestion,
+                        distanceUnit = prefs.distanceUnit,
+                        rateMap = rateMap,
+                        onOpenDetails = onOpenPlace,
+                        onDirections = { name, lat, lon -> GoogleMapsIntentHelper.openDirections(context, name, lat, lon) },
+                        onToggleSave = onToggleSave,
+                        onOpenTolls = onOpenTourMode,
+                        onDismiss = {
+                            selectedPlace = null
+                            selectedToll = null
+                        },
+                        modifier = Modifier.testTag("map_selected_place_card")
+                    )
                 }
             }
 
@@ -821,6 +864,7 @@ fun MapScreen(
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                selectedToll = null
                                 selectedPlace = place
                                 currentZoom = 16
                             },
@@ -898,6 +942,51 @@ fun MapScreen(
                             )
                         }
                     }
+                    if (masterSuggestions.isNotEmpty()) {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(masterSuggestions, key = { "map_ms_${it.id}" }) { sug ->
+                                val isSel = (sug.isToll && selectedToll?.id == sug.toll?.id) || (!sug.isToll && selectedPlace?.id == sug.id)
+                                MasterSuggestionChipCard(
+                                    suggestion = sug,
+                                    isSelected = isSel,
+                                    onClick = {
+                                        if (sug.isToll) {
+                                            selectedPlace = null
+                                            selectedToll = if (isSel) null else sug.toll
+                                        } else {
+                                            selectedToll = null
+                                            selectedPlace = if (isSel) null else sug.place
+                                            if (sug.place != null && !isSel) currentZoom = 16
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    if (selectedToll != null || selectedPlace != null) {
+                        Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            LiveMapPinPopupCard(
+                                originLat = originLat,
+                                originLon = originLon,
+                                place = selectedPlace,
+                                toll = selectedToll,
+                                suggestion = selectedSuggestion,
+                                distanceUnit = prefs.distanceUnit,
+                                rateMap = rateMap,
+                                onOpenDetails = onOpenPlace,
+                                onDirections = { name, lat, lon -> GoogleMapsIntentHelper.openDirections(context, name, lat, lon) },
+                                onToggleSave = onToggleSave,
+                                onOpenTolls = onOpenTourMode,
+                                onDismiss = {
+                                    selectedPlace = null
+                                    selectedToll = null
+                                }
+                            )
+                        }
+                    }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
@@ -908,6 +997,7 @@ fun MapScreen(
                             Card(
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedToll = null
                                     selectedPlace = place
                                     currentZoom = 16
                                 },
@@ -956,13 +1046,24 @@ fun MapScreen(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Icon(Icons.Rounded.Star, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(13.dp))
-                                            Text(
-                                                text = if (place.googleRatingCount > 0) String.format(Locale.US, "%.1f (%,d)", place.ratingSignal, place.googleRatingCount)
-                                                else String.format(Locale.US, "%.1f", place.ratingSignal),
-                                                style = MaterialTheme.typography.labelSmall
-                                            )
+                                        if (place.ratingSignal > 0f) {
+                                            val hasRealRating = place.googleRatingCount > 0 || place.reviewCount > 0
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Icon(
+                                                    imageVector = if (hasRealRating) Icons.Rounded.Star else Icons.Rounded.Info,
+                                                    contentDescription = null,
+                                                    tint = if (hasRealRating) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Text(
+                                                    text = when {
+                                                        place.googleRatingCount > 0 -> String.format(Locale.US, "%.1f (%,d)", place.ratingSignal, place.googleRatingCount)
+                                                        hasRealRating -> String.format(Locale.US, "%.1f", place.ratingSignal)
+                                                        else -> String.format(Locale.US, "Info %.1f", place.ratingSignal)
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
                                         }
                                     }
                                     IconButton(onClick = { onOpenPlace(place.id) }) {

@@ -3,8 +3,10 @@ package com.example
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -20,14 +22,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.EventNote
+import androidx.compose.material.icons.automirrored.outlined.EventNote
+import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.EventNote
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Radar
@@ -64,10 +69,13 @@ import androidx.navigation.navArgument
 import com.example.data.expense.ExpenseCatalog
 import com.example.data.model.AppThemeMode
 import com.example.ui.MainViewModel
+import com.example.ui.components.ActiveLiveMapHost
 import com.example.ui.components.AreaPickerBottomSheet
 import com.example.ui.components.MenuPreferencesSheet
 import com.example.ui.components.NetworkConnectivityBanner
+import com.example.ui.components.ObscuraPersistentProgressBar
 import com.example.ui.components.OfflineCacheDetailSheet
+import com.example.ui.components.QuickToolsSheet
 import com.example.ui.components.WelcomeOnboardingDialog
 import com.example.ui.screens.ExpensesScreen
 import com.example.ui.screens.ExploreScreen
@@ -81,8 +89,6 @@ import com.example.ui.screens.TourModeScreen
 import com.example.ui.screens.TravelNotesScreen
 import com.example.ui.screens.TripStoryStudioScreen
 import com.example.ui.theme.RoamScoutTheme
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 private data class NavTab(
     val route: String,
@@ -109,8 +115,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        viewModel.handleIncomingMapsIntent(intent)
-        viewModel.consumeDeepLink(intent)
+        if (savedInstanceState == null) {
+            viewModel.handleIncomingMapsIntent(intent)
+            viewModel.consumeDeepLink(intent)
+        }
         setContent {
             val prefs by viewModel.preferences.collectAsStateWithLifecycle()
             val darkTheme = when (prefs.themeMode) {
@@ -118,10 +126,38 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.LIGHT -> false
                 AppThemeMode.DARK -> true
             }
+            androidx.compose.runtime.DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = SystemBarStyle.auto(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    ) { darkTheme },
+                    navigationBarStyle = SystemBarStyle.auto(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    ) { darkTheme }
+                )
+                onDispose {}
+            }
             RoamScoutTheme(darkTheme = darkTheme) {
                 RoamScoutRoot(viewModel = viewModel)
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        viewModel.enterForegroundLiveMap()
+    }
+
+    override fun onStop() {
+        viewModel.exitForegroundLiveMap()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshConnectivity()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -171,6 +207,11 @@ fun RoamScoutRoot(
     val activePackingItems by viewModel.activePackingItems.collectAsStateWithLifecycle()
     val packingSuggestions by viewModel.packingSuggestions.collectAsStateWithLifecycle()
     val activeExpenses by viewModel.activeExpenses.collectAsStateWithLifecycle()
+    val activeTripMembers by viewModel.activeTripMembers.collectAsStateWithLifecycle()
+    val activeTollCheckpoints by viewModel.activeTollCheckpoints.collectAsStateWithLifecycle()
+    val activeTollCrossings by viewModel.activeTollCrossings.collectAsStateWithLifecycle()
+    val isScanningTolls by viewModel.isScanningTolls.collectAsStateWithLifecycle()
+    val lastAutoTollCrossing by viewModel.lastAutoTollCrossing.collectAsStateWithLifecycle()
     val currencyRates by viewModel.currencyRates.collectAsStateWithLifecycle()
     val activeTravelNotes by viewModel.activeTravelNotes.collectAsStateWithLifecycle()
     val weatherForecast by viewModel.weatherForecast.collectAsStateWithLifecycle()
@@ -178,21 +219,47 @@ fun RoamScoutRoot(
     val tourUiState by viewModel.tourUiState.collectAsStateWithLifecycle()
     val tourSessions by viewModel.tourSessions.collectAsStateWithLifecycle()
     val upcomingPitStops by viewModel.upcomingPitStops.collectAsStateWithLifecycle()
+    val liveNearbyItems by viewModel.liveNearbyItems.collectAsStateWithLifecycle()
+    val masterSuggestions by viewModel.masterSuggestions.collectAsStateWithLifecycle()
     val storyRenderProgress by viewModel.storyRenderProgress.collectAsStateWithLifecycle()
     val storyRenderStatus by viewModel.storyRenderStatus.collectAsStateWithLifecycle()
     val isRenderingStoryMedia by viewModel.isRenderingStoryMedia.collectAsStateWithLifecycle()
 
-    var showAreaPicker by remember { mutableStateOf(false) }
-    var showOfflineCacheSheet by remember { mutableStateOf(false) }
-    var showMenuPrefsSheet by remember { mutableStateOf(false) }
+    var showAreaPicker by rememberSaveable { mutableStateOf(false) }
+    var showOfflineCacheSheet by rememberSaveable { mutableStateOf(false) }
+    var showMenuPrefsSheet by rememberSaveable { mutableStateOf(false) }
+    var showToolsSheet by rememberSaveable { mutableStateOf(false) }
     var pendingOnboardDiet by remember { mutableStateOf(emptySet<String>()) }
     var pendingOnboardAvoid by remember { mutableStateOf(emptySet<String>()) }
-    var pendingOnboardSpice by remember { mutableStateOf("Any") }
+    var pendingOnboardSpice by rememberSaveable { mutableStateOf("Any") }
+    var hasLocPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner, context) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                val grantedNow = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                if (grantedNow && !hasLocPerm) {
+                    hasLocPerm = true
+                    viewModel.restartForegroundLivePreview()
+                } else {
+                    hasLocPerm = grantedNow
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(pendingDeepLink?.nonce) {
         val link = pendingDeepLink ?: return@LaunchedEffect
         if (!link.placeId.isNullOrBlank()) {
-            val encoded = URLEncoder.encode(link.placeId, "UTF-8")
+            val encoded = Uri.encode(link.placeId)
             navController.navigate("place/$encoded")
         } else if (link.tab == ROUTE_PLAN) {
             navController.navigate(ROUTE_PLAN) { launchSingleTop = true }
@@ -205,6 +272,7 @@ fun RoamScoutRoot(
     ) { result ->
         val granted = result[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
             result[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        hasLocPerm = granted
         if (!prefs.onboardingDone) {
             viewModel.completeOnboardingAndDiscover(
                 useLocation = granted,
@@ -213,6 +281,7 @@ fun RoamScoutRoot(
                 spicePreference = pendingOnboardSpice
             )
         } else if (granted) {
+            viewModel.restartForegroundLivePreview()
             viewModel.useRecentLocationAndScan()
         }
     }
@@ -221,6 +290,7 @@ fun RoamScoutRoot(
         val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
         if (coarse == PackageManager.PERMISSION_GRANTED || fine == PackageManager.PERMISSION_GRANTED) {
+            hasLocPerm = true
             onAlreadyGranted()
         } else {
             locationPermissionLauncher.launch(
@@ -245,19 +315,53 @@ fun RoamScoutRoot(
         }
     }
 
+    // Simplified 3-tab primary navigation ("one window, one page, one clear option");
+    // Scout Lab is 1-tap from the persistent Obscura bar, and Settings + Cache + Tools live in QuickToolsSheet.
     val navTabs = remember {
         listOf(
             NavTab(ROUTE_EXPLORE, "Explore", Icons.Rounded.Explore, Icons.Outlined.Explore),
-            NavTab(ROUTE_MAP, "Map", Icons.Rounded.Map, Icons.Outlined.Map),
-            NavTab(ROUTE_PLAN, "Plan", Icons.Rounded.EventNote, Icons.Outlined.EventNote),
-            NavTab(ROUTE_SCOUT, "Scout", Icons.Rounded.Radar, Icons.Outlined.Radar),
-            NavTab(ROUTE_SETTINGS, "Settings", Icons.Rounded.Settings, Icons.Outlined.Settings)
+            NavTab(ROUTE_MAP, "Live Map", Icons.Rounded.Map, Icons.Outlined.Map),
+            NavTab(ROUTE_PLAN, "Trip", Icons.AutoMirrored.Rounded.EventNote, Icons.AutoMirrored.Outlined.EventNote)
         )
     }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_EXPLORE
     val showChrome = currentRoute in navTabs.map { it.route }
+
+    if (showToolsSheet) {
+        val activePrefCount = prefs.activeFoodSpecs.size + prefs.avoidTags.size + prefs.preferredCuisines.size +
+            (if (prefs.spicePreference != "Any") 1 else 0) +
+            (if (prefs.pricePreference != "Any") 1 else 0) +
+            (if (prefs.customFoodKeyword.isNotBlank()) 1 else 0)
+        QuickToolsSheet(
+            cachedAreasCount = cachedAreas.size,
+            storedSummariesCount = allSummaries.size,
+            totalPlaces = totalPlaces,
+            activePrefCount = activePrefCount,
+            expensesCount = activeExpenses.size,
+            packingLabel = if (activePackingItems.isNotEmpty()) "${activePackingItems.count { it.isPacked }}/${activePackingItems.size} packed" else "",
+            notesCount = activeTravelNotes.size,
+            tourActive = tourUiState.isRecording,
+            tourStoriesCount = tourSessions.size,
+            isOfflineMode = prefs.offlineMode,
+            onDismiss = { showToolsSheet = false },
+            onOpenTourMode = { navController.navigate(ROUTE_TOUR) },
+            onOpenStories = {
+                val latest = tourSessions.firstOrNull()
+                if (latest != null) navController.navigate("story/${latest.id}")
+                else navController.navigate(ROUTE_TOUR)
+            },
+            onOpenCacheDetails = { showOfflineCacheSheet = true },
+            onOpenMenuPrefs = { showMenuPrefsSheet = true },
+            onOpenExpenses = { navController.navigate(ROUTE_EXPENSES) },
+            onOpenPacking = { navController.navigate(ROUTE_PACKING) },
+            onOpenNotes = { navController.navigate(ROUTE_NOTES) },
+            onOpenScoutLab = { navController.navigate(ROUTE_SCOUT) },
+            onOpenSettings = { navController.navigate(ROUTE_SETTINGS) },
+            onToggleOfflineMode = { viewModel.setOfflineMode(!prefs.offlineMode) }
+        )
+    }
 
     if (!prefs.onboardingDone) {
         WelcomeOnboardingDialog(
@@ -335,7 +439,7 @@ fun RoamScoutRoot(
                 }
             },
             onOpenPlaceSummary = { placeId ->
-                val encoded = URLEncoder.encode(placeId, "UTF-8")
+                val encoded = Uri.encode(placeId)
                 navController.navigate("place/$encoded")
             },
             onDismiss = { showOfflineCacheSheet = false }
@@ -344,6 +448,7 @@ fun RoamScoutRoot(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp || maxHeight < 500.dp
+        val isCompactLandscape = maxHeight < 480.dp
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
@@ -384,7 +489,7 @@ fun RoamScoutRoot(
                     .padding(innerPadding)
             ) {
                 if (showChrome && useRail) {
-                    NavigationRail {
+                    NavigationRail(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         navTabs.forEach { tab ->
                             val selected = currentRoute == tab.route
                             NavigationRailItem(
@@ -404,7 +509,8 @@ fun RoamScoutRoot(
                                         contentDescription = tab.label
                                     )
                                 },
-                                label = { Text(tab.label) }
+                                label = { Text(tab.label) },
+                                modifier = Modifier.testTag("nav_tab_${tab.route}")
                             )
                         }
                     }
@@ -416,9 +522,54 @@ fun RoamScoutRoot(
                         cachedAreasCount = cachedAreas.size,
                         storedSummariesCount = allSummaries.size,
                         onToggleOfflineMode = { viewModel.setOfflineMode(!prefs.offlineMode) },
-                        onOpenCacheDetails = { showOfflineCacheSheet = true }
+                        onOpenCacheDetails = { showOfflineCacheSheet = true },
+                        onRetryConnectivity = viewModel::refreshConnectivity
                     )
-                    Box(modifier = Modifier.weight(1f)) {
+                    if (!(currentRoute == ROUTE_TOUR && isCompactLandscape)) {
+                        ObscuraPersistentProgressBar(
+                            progress = scoutProgress,
+                            networkStatus = networkStatus,
+                            remoteObscuraEnabled = prefs.remoteObscuraEnabled,
+                            totalPlaces = totalPlaces,
+                            totalMenus = totalMenus,
+                            totalReviews = totalReviews,
+                            onOpenScoutLab = {
+                                viewModel.refreshConnectivity()
+                                if (currentRoute != ROUTE_SCOUT) {
+                                    navController.navigate(ROUTE_SCOUT) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            }
+                        )
+                    }
+                    val dockRateMap = remember(currencyRates) { ExpenseCatalog.rateMap(currencyRates) }
+                    val showPersistentLiveMap = currentRoute != ROUTE_MAP && currentRoute != ROUTE_TOUR
+                    ActiveLiveMapHost(
+                        showMapDock = showPersistentLiveMap,
+                        prefs = prefs,
+                        networkStatus = networkStatus,
+                        tourState = tourUiState,
+                        places = activeAreaPlaces,
+                        tolls = activeTollCheckpoints,
+                        masterSuggestions = masterSuggestions,
+                        rateMap = dockRateMap,
+                        hasLocationPermission = hasLocPerm,
+                        onRequestLocation = {
+                            requestLocationOrRun {
+                                viewModel.restartForegroundLivePreview()
+                                viewModel.useRecentLocationAndScan()
+                            }
+                        },
+                        onOpenPlace = { id ->
+                            val encoded = Uri.encode(id)
+                            navController.navigate("place/$encoded")
+                        },
+                        onToggleSave = viewModel::toggleSaved,
+                        onOpenFullTourMap = { navController.navigate(ROUTE_TOUR) },
+                        onOpenTolls = { navController.navigate(ROUTE_TOUR) },
+                        modifier = Modifier.weight(1f)
+                    ) {
                         NavHost(
                             navController = navController,
                             startDestination = ROUTE_EXPLORE,
@@ -455,7 +606,7 @@ fun RoamScoutRoot(
                                 onToggleFoodSpec = viewModel::toggleFoodSpec,
                                 onSaveCustomFoodKeyword = viewModel::setCustomFoodKeyword,
                                 onPlaceClick = { id ->
-                                    val encoded = URLEncoder.encode(id, "UTF-8")
+                                    val encoded = Uri.encode(id)
                                     navController.navigate("place/$encoded")
                                 },
                                 onToggleSave = viewModel::toggleSaved,
@@ -465,7 +616,9 @@ fun RoamScoutRoot(
                                 storedSummaries = allSummaries,
                                 totalStoredPlaces = totalPlaces,
                                 onOpenCacheDetails = { showOfflineCacheSheet = true },
-                                onOpenMenuPrefs = { showMenuPrefsSheet = true }
+                                onOpenMenuPrefs = { showMenuPrefsSheet = true },
+                                onOpenTools = { showToolsSheet = true },
+                                globalSavedCount = remember(allPlaces) { allPlaces.count { it.isSaved } }
                             )
                         }
 
@@ -487,9 +640,20 @@ fun RoamScoutRoot(
                                 onUseRecentLocation = { requestLocationOrRun { viewModel.useRecentLocationAndScan() } },
                                 onCacheAreaOffline = viewModel::cacheCurrentAreaOffline,
                                 onOpenPlace = { id ->
-                                    val encoded = URLEncoder.encode(id, "UTF-8")
+                                    val encoded = Uri.encode(id)
                                     navController.navigate("place/$encoded")
-                                }
+                                },
+                                onOpenTourMode = { navController.navigate(ROUTE_TOUR) },
+                                onOpenTools = { showToolsSheet = true },
+                                tourModeActive = tourUiState.isRecording,
+                                tolls = activeTollCheckpoints,
+                                masterSuggestions = masterSuggestions,
+                                liveLat = tourUiState.currentLat,
+                                liveLon = tourUiState.currentLon,
+                                headingDeg = tourUiState.liveHeadingDeg,
+                                breadcrumbs = tourUiState.recentBreadcrumbs,
+                                rateMap = dockRateMap,
+                                onToggleSave = viewModel::toggleSaved
                             )
                         }
 
@@ -523,7 +687,7 @@ fun RoamScoutRoot(
                                     onShiftTime = viewModel::shiftItineraryTime,
                                     onDeleteItem = viewModel::deleteItineraryItem,
                                     onOpenPlace = { id ->
-                                        val encoded = URLEncoder.encode(id, "UTF-8")
+                                        val encoded = Uri.encode(id)
                                         navController.navigate("place/$encoded")
                                     },
                                     onExportJson = viewModel::exportItineraryJson,
@@ -534,6 +698,7 @@ fun RoamScoutRoot(
                                     expenseCount = activeExpenses.size,
                                     tripExpenses = activeExpenses,
                                     currencyRates = currencyRates,
+                                    tripMembers = activeTripMembers,
                                     onSaveExpense = viewModel::addOrUpdateExpense,
                                     onDeleteExpense = viewModel::deleteExpense,
                                     onSetDailyLimit = viewModel::setDailySpendingLimit,
@@ -545,58 +710,112 @@ fun RoamScoutRoot(
                                     isRefreshingWeather = isRefreshingWeather,
                                     isOffline = networkStatus.effectiveOffline,
                                     onRefreshWeather = { viewModel.refreshWeather(force = true) },
+                                    tourStoriesCount = tourSessions.size,
+                                    onOpenStories = {
+                                        val latest = tourSessions.firstOrNull()
+                                        if (latest != null) navController.navigate("story/${latest.id}")
+                                        else navController.navigate(ROUTE_TOUR)
+                                    },
+                                    onOpenTools = { showToolsSheet = true },
                                     modifier = Modifier.widthIn(max = 960.dp)
                                 )
                             }
                         }
 
                         composable(ROUTE_NOTES) {
-                            TravelNotesScreen(
-                                activeTrip = activeTrip,
-                                notes = activeTravelNotes,
-                                onBack = { navController.popBackStack() },
-                                onSaveNote = viewModel::saveTravelNote,
-                                onTogglePinned = viewModel::toggleTravelNotePinned,
-                                onDeleteNote = viewModel::deleteTravelNote,
-                                onExportText = viewModel::exportTravelNotesText
-                            )
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                TravelNotesScreen(
+                                    activeTrip = activeTrip,
+                                    notes = activeTravelNotes,
+                                    onBack = { navController.popBackStack() },
+                                    onSaveNote = viewModel::saveTravelNote,
+                                    onTogglePinned = viewModel::toggleTravelNotePinned,
+                                    onDeleteNote = viewModel::deleteTravelNote,
+                                    onExportText = viewModel::exportTravelNotesText,
+                                    modifier = Modifier.widthIn(max = 960.dp)
+                                )
+                            }
                         }
 
                         composable(ROUTE_EXPENSES) {
-                            ExpensesScreen(
-                                activeTrip = activeTrip,
-                                selectedDayIndex = selectedDayIndex,
-                                homeCurrencyCode = prefs.homeCurrencyCode,
-                                expenses = activeExpenses,
-                                currencies = currencyRates,
-                                onBack = { navController.popBackStack() },
-                                onAddOrUpdateExpense = viewModel::addOrUpdateExpense,
-                                onDeleteExpense = viewModel::deleteExpense,
-                                onSetHomeCurrency = viewModel::setHomeCurrency,
-                                onSaveCurrencyRate = viewModel::saveCurrencyRate,
-                                onDeleteCurrencyRate = viewModel::deleteCurrencyRate,
-                                onResetDefaultRates = viewModel::resetDefaultCurrencyRates,
-                                onExportText = viewModel::exportExpensesText
-                            )
+                            val placeById = remember(allPlaces) { allPlaces.associateBy { it.id } }
+                            val tripWaypoints = remember(activeTripItems, placeById, tourUiState.currentLat, tourUiState.currentLon) {
+                                val scheduledCoords = activeTripItems.mapNotNull { item ->
+                                    item.placeId?.let { placeById[it] }?.let { it.lat to it.lon }
+                                }
+                                val curLat = tourUiState.currentLat
+                                val curLon = tourUiState.currentLon
+                                when {
+                                    scheduledCoords.isNotEmpty() -> scheduledCoords
+                                    curLat != null && curLon != null -> listOf(curLat to curLon)
+                                    else -> emptyList()
+                                }
+                            }
+                            val tripRouteLabel = remember(activeTripItems, activeTrip) {
+                                val stopCount = activeTripItems.count { it.placeId != null }
+                                if (stopCount > 0) "$stopCount planned stop${if (stopCount == 1) "" else "s"}"
+                                else activeTrip?.areaLabel.orEmpty()
+                            }
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                ExpensesScreen(
+                                    prefs = prefs,
+                                    activeTrip = activeTrip,
+                                    selectedDayIndex = selectedDayIndex,
+                                    homeCurrencyCode = prefs.homeCurrencyCode,
+                                    expenses = activeExpenses,
+                                    currencies = currencyRates,
+                                    members = activeTripMembers,
+                                    tollCheckpoints = activeTollCheckpoints,
+                                    tollCrossings = activeTollCrossings,
+                                    isScanningTolls = isScanningTolls,
+                                    onBack = { navController.popBackStack() },
+                                    onAddOrUpdateExpense = viewModel::addOrUpdateExpense,
+                                    onDeleteExpense = viewModel::deleteExpense,
+                                    onBulkUpdateExpenses = viewModel::bulkUpdateExpenses,
+                                    onBulkDeleteExpenses = viewModel::bulkDeleteExpenses,
+                                    onSaveMember = viewModel::saveTripMember,
+                                    onDeleteMember = viewModel::deleteTripMember,
+                                    onBuildEmailDraft = viewModel::buildExpenseEmailDraft,
+                                    onScanTolls = viewModel::scanTollsNow,
+                                    onSaveTollCheckpoint = viewModel::saveTollCheckpoint,
+                                    onToggleTollAutoTrack = viewModel::toggleTollAutoTrack,
+                                    onDeleteTollCheckpoint = viewModel::deleteTollCheckpoint,
+                                    onLogTollCrossing = { cp -> viewModel.logOrSimulateTollCrossing(cp, wasAutoDetected = false) },
+                                    onUndoTollCrossing = viewModel::undoTollCrossing,
+                                    onSetTollAutoAddEnabled = viewModel::setTollAutoAddEnabled,
+                                    onSetTollVehicleClass = viewModel::setTollVehicleClass,
+                                    onSetHomeCurrency = viewModel::setHomeCurrency,
+                                    onSaveCurrencyRate = viewModel::saveCurrencyRate,
+                                    onDeleteCurrencyRate = viewModel::deleteCurrencyRate,
+                                    onResetDefaultRates = viewModel::resetDefaultCurrencyRates,
+                                    onExportText = viewModel::exportExpensesText,
+                                    modifier = Modifier.widthIn(max = 960.dp),
+                                    routeWaypoints = tripWaypoints,
+                                    routeLabel = tripRouteLabel
+                                )
+                            }
                         }
 
                         composable(ROUTE_PACKING) {
-                            PackingListScreen(
-                                activeTrip = activeTrip,
-                                items = activePackingItems,
-                                suggestions = packingSuggestions,
-                                onBack = { navController.popBackStack() },
-                                onAddOrUpdateItem = viewModel::addPackingItem,
-                                onTogglePacked = viewModel::togglePackingItem,
-                                onUpdateQuantity = viewModel::updatePackingQuantity,
-                                onToggleEssential = viewModel::togglePackingEssential,
-                                onDeleteItem = viewModel::deletePackingItem,
-                                onResetPacked = viewModel::resetPackingList,
-                                onClearCategory = viewModel::clearPackingCategory,
-                                onApplyTemplate = viewModel::applyPackingTemplate,
-                                onAddSuggestion = viewModel::addSmartSuggestion,
-                                onExportText = viewModel::exportPackingText
-                            )
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                PackingListScreen(
+                                    activeTrip = activeTrip,
+                                    items = activePackingItems,
+                                    suggestions = packingSuggestions,
+                                    onBack = { navController.popBackStack() },
+                                    onAddOrUpdateItem = viewModel::addPackingItem,
+                                    onTogglePacked = viewModel::togglePackingItem,
+                                    onUpdateQuantity = viewModel::updatePackingQuantity,
+                                    onToggleEssential = viewModel::togglePackingEssential,
+                                    onDeleteItem = viewModel::deletePackingItem,
+                                    onResetPacked = viewModel::resetPackingList,
+                                    onClearCategory = viewModel::clearPackingCategory,
+                                    onApplyTemplate = viewModel::applyPackingTemplate,
+                                    onAddSuggestion = viewModel::addSmartSuggestion,
+                                    onExportText = viewModel::exportPackingText,
+                                    modifier = Modifier.widthIn(max = 960.dp)
+                                )
+                            }
                         }
 
                         composable(ROUTE_SCOUT) {
@@ -612,6 +831,7 @@ fun RoamScoutRoot(
                                     onRunDeepScout = viewModel::runDeepScoutOnly,
                                     onResetCircuitBreakers = viewModel::resetCircuitBreakers,
                                     onClearLogs = viewModel::clearLogs,
+                                    onBack = { navController.popBackStack() },
                                     modifier = Modifier.widthIn(max = 960.dp)
                                 )
                             }
@@ -646,6 +866,7 @@ fun RoamScoutRoot(
                                     onImportModel = viewModel::importLlmModel,
                                     onDownloadModel = viewModel::downloadLlmModel,
                                     onReloadModel = viewModel::reloadLlmModel,
+                                    onCancelModelDownload = viewModel::cancelLlmDownload,
                                     onRemoveModel = viewModel::removeLlmModel,
                                     onSetTileCacheQuotaMb = viewModel::setTileCacheQuotaMb,
                                     onDeleteCachedArea = viewModel::deleteCachedArea,
@@ -665,6 +886,13 @@ fun RoamScoutRoot(
                                     onSetTourShowParking = viewModel::setTourShowParking,
                                     onClearLiveDiscoveryOnly = viewModel::clearLiveDiscoveryData,
                                     onSetOllamaConfig = viewModel::setOllamaConfig,
+                                    onSetTollAutoAddEnabled = viewModel::setTollAutoAddEnabled,
+                                    onSetTollVehicleClass = viewModel::setTollVehicleClass,
+                                    onSetTollTriggerRadiusMeters = viewModel::setTollTriggerRadiusMeters,
+                                    onSetTollCooldownMinutes = viewModel::setTollCooldownMinutes,
+                                    onSetTollFallbackFeeUsd = viewModel::setTollFallbackFeeUsd,
+                                    onSetTollNotifyOnApproach = viewModel::setTollNotifyOnApproach,
+                                    onBack = { navController.popBackStack() },
                                     modifier = Modifier.widthIn(max = 960.dp)
                                 )
                             }
@@ -674,31 +902,54 @@ fun RoamScoutRoot(
                             val highlights = remember(activeAreaPlaces) {
                                 activeAreaPlaces.filter { it.category == "TOURIST" || it.category == "FOOD" }
                             }
-                            TourModeScreen(
-                                prefs = prefs,
-                                tourState = tourUiState,
-                                upcomingPitStops = upcomingPitStops,
-                                nearbyHighlights = highlights,
-                                pastSessions = tourSessions,
-                                onBack = { navController.popBackStack() },
-                                onStartTour = viewModel::startTourMode,
-                                onStopTourAndOpenStory = {
-                                    viewModel.stopTourModeAndOpenStory { sid ->
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                TourModeScreen(
+                                    prefs = prefs,
+                                    tourState = tourUiState,
+                                    upcomingPitStops = upcomingPitStops,
+                                    nearbyHighlights = highlights,
+                                    pastSessions = tourSessions,
+                                    onBack = { navController.popBackStack() },
+                                    onStartTour = viewModel::startTourMode,
+                                    onStopTourAndOpenStory = {
+                                        viewModel.stopTourModeAndOpenStory { sid ->
+                                            navController.navigate("story/$sid")
+                                        }
+                                    },
+                                    onAcknowledgeBreak = viewModel::acknowledgeTourBreak,
+                                    onScanPitStops = viewModel::scanPitStopsNow,
+                                    onLogMoment = viewModel::logTourMoment,
+                                    onOpenPlace = { id ->
+                                        val encoded = Uri.encode(id)
+                                        navController.navigate("place/$encoded")
+                                    },
+                                    onOpenStory = { sid ->
                                         navController.navigate("story/$sid")
-                                    }
-                                },
-                                onAcknowledgeBreak = viewModel::acknowledgeTourBreak,
-                                onScanPitStops = viewModel::scanPitStopsNow,
-                                onLogMoment = viewModel::logTourMoment,
-                                onOpenPlace = { id ->
-                                    val encoded = URLEncoder.encode(id, "UTF-8")
-                                    navController.navigate("place/$encoded")
-                                },
-                                onOpenStory = { sid ->
-                                    navController.navigate("story/$sid")
-                                },
-                                onDeleteSession = viewModel::deleteTourSession
-                            )
+                                    },
+                                    onDeleteSession = viewModel::deleteTourSession,
+                                    tollCheckpoints = activeTollCheckpoints,
+                                    tollCrossings = activeTollCrossings,
+                                    currencies = currencyRates,
+                                    isScanningTolls = isScanningTolls,
+                                    lastAutoTollCrossing = lastAutoTollCrossing,
+                                    onScanTolls = viewModel::scanTollsNow,
+                                    onSaveTollCheckpoint = viewModel::saveTollCheckpoint,
+                                    onToggleTollAutoTrack = viewModel::toggleTollAutoTrack,
+                                    onDeleteTollCheckpoint = viewModel::deleteTollCheckpoint,
+                                    onLogTollCrossing = { cp -> viewModel.logOrSimulateTollCrossing(cp, wasAutoDetected = false) },
+                                    onUndoTollCrossing = viewModel::undoTollCrossing,
+                                    onDismissAutoTollBanner = viewModel::dismissAutoTollBanner,
+                                    onSetTollAutoAddEnabled = viewModel::setTollAutoAddEnabled,
+                                    onSetTollVehicleClass = viewModel::setTollVehicleClass,
+                                    liveNearbyItems = liveNearbyItems,
+                                    masterSuggestions = masterSuggestions,
+                                    isOffline = networkStatus.effectiveOffline,
+                                    onEnterTourScreen = viewModel::enterTourModeScreen,
+                                    onExitTourScreen = viewModel::exitTourModeScreen,
+                                    onToggleSavePlace = viewModel::toggleSaved,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                         }
 
                         composable(
@@ -710,33 +961,40 @@ fun RoamScoutRoot(
                             val points by viewModel.observeTourPoints(sessionId).collectAsStateWithLifecycle(initialValue = emptyList())
                             val moments by viewModel.observeTourMoments(sessionId).collectAsStateWithLifecycle(initialValue = emptyList())
 
-                            TripStoryStudioScreen(
-                                session = session,
-                                points = points,
-                                moments = moments,
-                                isRenderingMedia = isRenderingStoryMedia,
-                                renderProgress = storyRenderProgress,
-                                renderStatus = storyRenderStatus,
-                                onBack = { navController.popBackStack() },
-                                onGenerateScript = { viewModel.generateTourStoryScript(sessionId) },
-                                onSaveScript = { text -> viewModel.saveCustomTourStoryScript(sessionId, text) },
-                                onExportCollage = { viewModel.generateTourCollage(sessionId) },
-                                onExportVideo = { viewModel.generateTourVideo(sessionId) },
-                                onDeleteMoment = viewModel::deleteTourMoment
-                            )
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                TripStoryStudioScreen(
+                                    session = session,
+                                    points = points,
+                                    moments = moments,
+                                    isRenderingMedia = isRenderingStoryMedia,
+                                    renderProgress = storyRenderProgress,
+                                    renderStatus = storyRenderStatus,
+                                    onBack = { navController.popBackStack() },
+                                    onGenerateScript = { viewModel.generateTourStoryScript(sessionId) },
+                                    onSaveScript = { text -> viewModel.saveCustomTourStoryScript(sessionId, text) },
+                                    onExportCollage = { viewModel.generateTourCollage(sessionId) },
+                                    onExportVideo = { viewModel.generateTourVideo(sessionId) },
+                                    onDeleteMoment = viewModel::deleteTourMoment,
+                                    modifier = Modifier.widthIn(max = 960.dp)
+                                )
+                            }
                         }
 
                         composable(
                             route = ROUTE_PLACE_DETAIL,
                             arguments = listOf(navArgument("placeId") { type = NavType.StringType })
                         ) { entry ->
-                            val rawId = entry.arguments?.getString("placeId").orEmpty()
-                            val placeId = remember(rawId) { URLDecoder.decode(rawId, "UTF-8") }
+                            // Navigation Compose decodes route arguments once automatically
+                            val placeId = entry.arguments?.getString("placeId").orEmpty()
                             val place by viewModel.observePlace(placeId).collectAsStateWithLifecycle(initialValue = null)
                             val menus by viewModel.observeMenus(placeId).collectAsStateWithLifecycle(initialValue = emptyList())
                             val reviews by viewModel.observeReviews(placeId).collectAsStateWithLifecycle(initialValue = emptyList())
                             val summary by viewModel.observePlaceSummary(placeId).collectAsStateWithLifecycle(initialValue = null)
                             val scheduledSlots by viewModel.observeItineraryForPlace(placeId).collectAsStateWithLifecycle(initialValue = emptyList())
+                            val placeNameKey = place?.name.orEmpty()
+                            val placeLogs by remember(placeNameKey) {
+                                viewModel.observeLogsForPlace(placeNameKey)
+                            }.collectAsStateWithLifecycle(initialValue = emptyList())
 
                             PlaceDetailScreen(
                                 place = place,
@@ -749,11 +1007,15 @@ fun RoamScoutRoot(
                                 activeTrip = activeTrip,
                                 selectedDayIndex = selectedDayIndex,
                                 scheduledSlots = scheduledSlots,
+                                placeLogs = placeLogs,
                                 onBack = { navController.popBackStack() },
                                 onToggleSave = viewModel::toggleSaved,
                                 onRunObscuraCheck = viewModel::scoutSinglePlace,
+                                onSetWebsiteAndScout = viewModel::setPlaceWebsiteAndScout,
                                 onRegenerateSummary = viewModel::regeneratePlaceSummary,
                                 onOpenMenuPrefs = { showMenuPrefsSheet = true },
+                                extractionJs = remember { viewModel.obscuraExtractionJs() },
+                                onExtractSandboxPage = viewModel::ingestSandboxCapturedPage,
                                 onScheduleStop = viewModel::scheduleStop
                             )
                         }

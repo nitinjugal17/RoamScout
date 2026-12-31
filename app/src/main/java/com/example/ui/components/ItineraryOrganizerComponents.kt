@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -65,6 +67,8 @@ import com.example.data.model.DistanceUnit
 import com.example.ui.Formatters
 import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
 
 enum class SavedSpotTrayFilter(val label: String) {
     ALL("All"),
@@ -245,6 +249,7 @@ fun SavedSpotsOrganizerTray(
                         Text(
                             text = if (unscheduled.isEmpty()) {
                                 if (savedPlaces.isEmpty()) "Bookmark places in Explore to organize here"
+                                else if (savedPlaces.size == 1) "Your 1 saved spot is scheduled!"
                                 else "All ${savedPlaces.size} saved spots are scheduled!"
                             } else {
                                 "${unscheduled.size} ready to add to Day $selectedDayIndex"
@@ -277,11 +282,11 @@ fun SavedSpotsOrganizerTray(
             }
 
             if (unscheduled.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp),
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 14.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    SavedSpotTrayFilter.entries.forEach { tab ->
+                    items(SavedSpotTrayFilter.entries) { tab ->
                         val count = when (tab) {
                             SavedSpotTrayFilter.ALL -> unscheduled.size
                             SavedSpotTrayFilter.FOOD -> foodCount
@@ -326,7 +331,7 @@ fun SavedSpotsOrganizerTray(
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp)
                         .clip(RoundedCornerShape(10.dp))
-                        .background(PositiveEmeraldContainer.copy(alpha = 0.7f))
+                        .background(positiveContainerColor())
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -334,13 +339,13 @@ fun SavedSpotsOrganizerTray(
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = PositiveEmerald,
+                        tint = positiveContentColor(),
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
                         text = "Every saved restaurant & attraction is placed on your itinerary.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PositiveEmerald
+                        color = positiveContentColor()
                     )
                 }
             }
@@ -459,6 +464,7 @@ private fun SavedSpotCard(
  * Shows attractions/dining breakdown, total scheduled duration, and category filter
  * pills for the currently selected day.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DayOverviewBar(
     dayItems: List<ItineraryItemEntity>,
@@ -487,10 +493,10 @@ fun DayOverviewBar(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         AnimatedVisibility(visible = dayItems.isNotEmpty()) {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SmallSummaryBadge(
                     icon = Icons.Rounded.Museum,

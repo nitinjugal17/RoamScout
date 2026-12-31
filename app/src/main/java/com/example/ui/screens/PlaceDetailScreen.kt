@@ -8,10 +8,10 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,21 +20,26 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.EventNote
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Directions
-import androidx.compose.material.icons.rounded.EventNote
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Phone
@@ -49,6 +54,7 @@ import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -60,12 +66,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,13 +92,18 @@ import com.example.data.local.ItineraryItemEntity
 import com.example.data.local.MenuItemEntity
 import com.example.data.local.PlaceEntity
 import com.example.data.local.ReviewSnippetEntity
+import com.example.data.local.ScoutLogEntity
 import com.example.data.local.SummaryEntity
 import com.example.data.local.TripEntity
 import com.example.data.model.AppPreferences
 import com.example.data.model.FoodSpecsCatalog
+import com.example.data.model.LogStatus
 import com.example.data.model.NetworkStatus
 import com.example.data.model.SummaryEngine
 import com.example.data.remote.GoogleMapsIntentHelper
+import com.example.data.remote.GooglePlacesClient
+import com.example.data.remote.TravelPlatformCatalog
+import com.example.data.remote.TravelPlatformLink
 import com.example.ui.Formatters
 import com.example.ui.components.GuardedDrawableImage
 import com.example.ui.components.PlaceTypeBadge
@@ -101,6 +115,10 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import java.util.Locale
 
 private enum class MenuFilterMode(val label: String) {
@@ -112,6 +130,7 @@ private enum class MenuFilterMode(val label: String) {
 private enum class ReviewSourceFilter(val label: String) {
     ALL("All"),
     GOOGLE("Google"),
+    OTA("Booking/OTA"),
     WEB("Web"),
     COMMUNITY("Community"),
     GUIDES("Guides")
@@ -120,9 +139,10 @@ private enum class ReviewSourceFilter(val label: String) {
 private fun ReviewSnippetEntity.matchesFilter(filter: ReviewSourceFilter): Boolean = when (filter) {
     ReviewSourceFilter.ALL -> true
     ReviewSourceFilter.GOOGLE -> sourceType == "GOOGLE" || sourceName.contains("Google", ignoreCase = true)
-    ReviewSourceFilter.WEB -> sourceType in setOf("TRIPADVISOR", "YELP", "WEB", "OFFICIAL")
+    ReviewSourceFilter.OTA -> sourceType in setOf("OTA", "TRIPADVISOR")
+    ReviewSourceFilter.WEB -> sourceType in setOf("TRIPADVISOR", "YELP", "WEB", "OFFICIAL", "OTA")
     ReviewSourceFilter.COMMUNITY -> sourceType == "REDDIT" || sourceName.contains("Reddit", ignoreCase = true)
-    ReviewSourceFilter.GUIDES -> sourceType in setOf("WIKIPEDIA", "WIKIVOYAGE")
+    ReviewSourceFilter.GUIDES -> sourceType in setOf("WIKIPEDIA", "WIKIDATA", "WIKIVOYAGE")
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -138,11 +158,15 @@ fun PlaceDetailScreen(
     activeTrip: TripEntity? = null,
     selectedDayIndex: Int = 1,
     scheduledSlots: List<ItineraryItemEntity> = emptyList(),
+    placeLogs: List<ScoutLogEntity> = emptyList(),
     onBack: () -> Unit,
     onToggleSave: (String, Boolean) -> Unit,
     onRunObscuraCheck: (String) -> Unit,
+    onSetWebsiteAndScout: (String, String) -> Unit = { _, _ -> },
     onRegenerateSummary: (String) -> Unit,
     onOpenMenuPrefs: () -> Unit = {},
+    extractionJs: String? = null,
+    onExtractSandboxPage: ((placeId: String, url: String, rawJson: String) -> Unit)? = null,
     onScheduleStop: (
         existingId: Long,
         tripId: Long?,
@@ -160,15 +184,43 @@ fun PlaceDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    var sandboxUrl by remember { mutableStateOf<String?>(null) }
-    var showScheduleSheet by remember { mutableStateOf(false) }
-    var showStreetView by remember { mutableStateOf(false) }
-    var menuFilter by remember { mutableStateOf(MenuFilterMode.ALL) }
-    var reviewFilter by remember { mutableStateOf(ReviewSourceFilter.ALL) }
+    var sandboxUrl by rememberSaveable { mutableStateOf<String?>(null) }
+    var showScheduleSheet by rememberSaveable { mutableStateOf(false) }
+    var showStreetView by rememberSaveable { mutableStateOf(false) }
+    var showWebsiteDialog by rememberSaveable { mutableStateOf(false) }
+    var websiteDraft by remember(place?.id, place?.website) { mutableStateOf(place?.website.orEmpty()) }
+    var websiteError by remember { mutableStateOf<String?>(null) }
+    var menuFilter by rememberSaveable { mutableStateOf(MenuFilterMode.ALL) }
+    var reviewFilter by rememberSaveable { mutableStateOf(ReviewSourceFilter.ALL) }
 
     if (place == null) {
-        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Place not found in cache.")
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Place not found in cache",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "It may have been cleared from live discoveries. Return to Explore to scan again.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = onBack, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Go Back")
+                }
+            }
         }
         return
     }
@@ -179,7 +231,11 @@ fun PlaceDetailScreen(
             title = place.name,
             stealthProfile = prefs.stealthProfile,
             isolateCookies = prefs.isolateCookiesPerRun,
-            onDismiss = { sandboxUrl = null }
+            onDismiss = { sandboxUrl = null },
+            extractionJs = extractionJs,
+            onExtractPage = if (onExtractSandboxPage != null) {
+                { currentUrl, rawJson -> onExtractSandboxPage(place.id, currentUrl, rawJson) }
+            } else null
         )
     }
 
@@ -204,23 +260,111 @@ fun PlaceDetailScreen(
         )
     }
 
+    if (showWebsiteDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                websiteError = null
+                showWebsiteDialog = false
+            },
+            title = { Text(if (place.website.isBlank()) "Add Official Website" else "Edit Official Website") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Enter the venue's website or menu URL so Obscura can extract dishes, prices, hours, photos, and Schema.org details.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = websiteDraft,
+                        onValueChange = {
+                            websiteDraft = it
+                            websiteError = null
+                        },
+                        label = { Text("Website URL") },
+                        placeholder = { Text("https://example.com/menu") },
+                        singleLine = true,
+                        isError = websiteError != null,
+                        supportingText = websiteError?.let { msg -> { Text(msg) } },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("detail_website_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = websiteDraft.trim()
+                        val normalized = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
+                            trimmed
+                        } else "https://$trimmed"
+                        val uri = runCatching { java.net.URI(normalized) }.getOrNull()
+                        val host = uri?.host.orEmpty()
+                        if (trimmed.isBlank() || host.isBlank() || !host.contains(".")) {
+                            websiteError = "Enter a valid website domain (e.g., example.com)"
+                        } else {
+                            showWebsiteDialog = false
+                            websiteError = null
+                            onSetWebsiteAndScout(place.id, normalized)
+                        }
+                    },
+                    modifier = Modifier.testTag("detail_website_save_button")
+                ) {
+                    Text("Save & Scout")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        websiteError = null
+                        showWebsiteDialog = false
+                    }
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     val isFood = place.category == "FOOD"
     val bannerRes = if (isFood) R.drawable.img_food_banner else R.drawable.img_landmark_banner
 
+    val travelLinks = remember(place.id, place.name, place.category, place.subType, prefs.centerLabel) {
+        TravelPlatformCatalog.linksForPlace(
+            placeName = place.name,
+            cityLabel = prefs.centerLabel,
+            category = place.category,
+            subType = place.subType,
+            lat = place.lat,
+            lon = place.lon
+        )
+    }
+
+    val latestDiagnostic = remember(placeLogs) {
+        placeLogs.firstOrNull {
+            it.status == LogStatus.WARNING.name ||
+                it.message.contains("No official website", ignoreCase = true) ||
+                it.message.contains("bot-verification", ignoreCase = true) ||
+                it.message.contains("HTTP 202", ignoreCase = true) ||
+                it.message.contains("HTTP 403", ignoreCase = true)
+        } ?: placeLogs.firstOrNull()
+    }
+
     val evaluatedMenus = remember(menus, prefs.activeFoodSpecs, prefs.avoidTags, prefs.customFoodKeyword, prefs.spicePreference) {
         menus.map { item ->
-            val hay = "${item.name} ${item.description} ${item.section} ${item.dietaryTags}".lowercase(Locale.US)
+            val rawText = "${item.name} ${item.description} ${item.section} ${item.dietaryTags}"
+            val hay = rawText.lowercase(Locale.ROOT)
             val avoidedHits = prefs.avoidTags.filter { avoidTag ->
-                FoodSpecsCatalog.avoidKeywordsFor(avoidTag).any { kw -> hay.contains(kw) }
+                FoodSpecsCatalog.matchesAvoidTag(rawText, avoidTag)
             }
             val matchesDiet = prefs.activeFoodSpecs.any { spec ->
-                hay.contains(spec.lowercase(Locale.US))
+                hay.contains(spec.lowercase(Locale.ROOT))
             }
             val matchesKeyword = prefs.customFoodKeyword.isNotBlank() &&
-                hay.contains(prefs.customFoodKeyword.lowercase(Locale.US))
+                hay.contains(prefs.customFoodKeyword.lowercase(Locale.ROOT))
             val matchesSpice = when (prefs.spicePreference) {
-                "Spicy" -> hay.contains("spicy") || hay.contains("chili") || hay.contains("masala")
-                "Mild" -> !hay.contains("spicy") && !hay.contains("chili") && !hay.contains("jalapeno")
+                "Spicy" -> Regex("""\b(spicy|chili|chilli|masala|jalapeno|sichuan|hot)\b""").containsMatchIn(hay)
+                "Mild" -> Regex("""\b(mild|gentle|non-spicy|no spice)\b""").containsMatchIn(hay)
                 else -> false
             }
             EvaluatedMenuItem(
@@ -243,13 +387,14 @@ fun PlaceDetailScreen(
         reviews.filter { it.matchesFilter(reviewFilter) }
     }
 
-    val overviewBlock: @Composable (Boolean) -> Unit = { cappedHero ->
+    val overviewBlock: @Composable (Boolean, Boolean) -> Unit = { cappedHero, shortHeight ->
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             DetailHeroBanner(
                 place = place,
                 bannerRes = bannerRes,
                 prefs = prefs,
                 cappedForWide = cappedHero,
+                shortHeight = shortHeight,
                 onBack = onBack,
                 onToggleSave = { onToggleSave(place.id, place.isSaved) }
             )
@@ -277,7 +422,7 @@ fun PlaceDetailScreen(
                             .heightIn(min = 48.dp)
                             .testTag("detail_schedule_button")
                     ) {
-                        Icon(Icons.Rounded.EventNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.AutoMirrored.Rounded.EventNote, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (scheduledSlots.isEmpty()) "Add to Itinerary" else "Schedule Again")
                     }
@@ -286,6 +431,7 @@ fun PlaceDetailScreen(
                     if (inspectTarget.isNotBlank()) {
                         OutlinedButton(
                             onClick = { sandboxUrl = inspectTarget },
+                            enabled = !networkStatus.effectiveOffline,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -398,9 +544,51 @@ fun PlaceDetailScreen(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (place.address.isNotBlank()) MetaRow(Icons.Rounded.Language, place.address)
+                    if (place.address.isNotBlank()) MetaRow(Icons.Rounded.LocationOn, place.address)
                     if (place.openingHours.isNotBlank()) MetaRow(Icons.Rounded.Schedule, place.openingHours)
                     if (place.phone.isNotBlank()) MetaRow(Icons.Rounded.Phone, place.phone)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Language,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (place.website.isNotBlank()) {
+                                    place.website.removePrefix("https://").removePrefix("http://").removeSuffix("/")
+                                } else {
+                                    "No official website listed on map data"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (place.website.isNotBlank()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                websiteDraft = place.website
+                                websiteError = null
+                                showWebsiteDialog = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.testTag("detail_edit_website_button")
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (place.website.isBlank()) "Add URL" else "Edit", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     MetaRow(
                         Icons.Rounded.Star,
                         buildString {
@@ -422,6 +610,61 @@ fun PlaceDetailScreen(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compare Live Prices, Deals & Reviews across MakeMyTrip, Agoda, Booking, TripAdvisor, etc.
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("travel_platforms_card"),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Rounded.Language, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text(
+                                text = when (place.category) {
+                                    "STAY" -> "Compare on Booking Sites"
+                                    "FOOD" -> "Menus & Reviews on Dining Sites"
+                                    else -> "Tickets, Deals & Travel Sites"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (networkStatus.effectiveOffline) {
+                                    "Offline — reconnect to open live booking/review sites in the Sandbox Browser."
+                                } else {
+                                    "Opens in Sandbox Browser — tap Save Details to cache prices & reviews offline."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        travelLinks.forEach { link ->
+                            OutlinedButton(
+                                onClick = { sandboxUrl = link.url },
+                                enabled = !networkStatus.effectiveOffline,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("platform_link_${link.id}")
+                            ) {
+                                Text(link.label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                             }
                         }
                     }
@@ -469,7 +712,7 @@ fun PlaceDetailScreen(
                         Spacer(Modifier.height(10.dp))
                         pros.forEach { p ->
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = PositiveEmerald, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = positiveContentColor(), modifier = Modifier.size(16.dp))
                                 Text(p, style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -478,7 +721,7 @@ fun PlaceDetailScreen(
                         Spacer(Modifier.height(6.dp))
                         cons.forEach { c ->
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 2.dp)) {
-                                Icon(Icons.Rounded.ThumbDown, contentDescription = null, tint = WarningGold, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.ThumbDown, contentDescription = null, tint = warningContentColor(), modifier = Modifier.size(16.dp))
                                 Text(c, style = MaterialTheme.typography.bodySmall)
                             }
                         }
@@ -486,10 +729,41 @@ fun PlaceDetailScreen(
                     if (!summary?.foodSpecMatch.isNullOrBlank()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = summary?.foodSpecMatch.orEmpty(),
+                            text = summary.foodSpecMatch,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.secondary
                         )
+                    }
+                    latestDiagnostic?.let { diag ->
+                        Spacer(Modifier.height(8.dp))
+                        Surface(
+                            color = if (diag.status == LogStatus.WARNING.name) warningContainerColor().copy(alpha = 0.7f)
+                            else MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail_obscura_diagnostic")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (diag.status == LogStatus.WARNING.name) Icons.Rounded.WarningAmber else Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    tint = if (diag.status == LogStatus.WARNING.name) warningContentColor() else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Last Obscura check: ${diag.message}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (diag.status == LogStatus.WARNING.name) warningContentColor() else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
                     OutlinedButton(
@@ -513,6 +787,7 @@ fun PlaceDetailScreen(
             .background(MaterialTheme.colorScheme.background)
     ) {
         val twoPane = maxWidth >= 840.dp
+        val shortHeight = maxHeight < 480.dp
 
         if (twoPane) {
             Row(modifier = Modifier.fillMaxSize()) {
@@ -522,7 +797,7 @@ fun PlaceDetailScreen(
                         .fillMaxHeight(),
                     contentPadding = PaddingValues(bottom = 32.dp)
                 ) {
-                    item { overviewBlock(true) }
+                    item { overviewBlock(true, shortHeight) }
                 }
                 LazyColumn(
                     modifier = Modifier
@@ -541,8 +816,16 @@ fun PlaceDetailScreen(
                         filteredReviews = filteredReviews,
                         reviewFilter = reviewFilter,
                         onSelectReviewFilter = { reviewFilter = it },
+                        travelLinks = travelLinks,
+                        latestDiagnostic = latestDiagnostic,
+                        isOffline = networkStatus.effectiveOffline,
                         onOpenMenuPrefs = onOpenMenuPrefs,
-                        onOpenSandboxUrl = { sandboxUrl = it }
+                        onOpenSandboxUrl = { sandboxUrl = it },
+                        onOpenWebsiteDialog = {
+                            websiteDraft = place.website
+                            websiteError = null
+                            showWebsiteDialog = true
+                        }
                     )
                 }
             }
@@ -551,7 +834,7 @@ fun PlaceDetailScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 36.dp)
             ) {
-                item { overviewBlock(false) }
+                item { overviewBlock(false, shortHeight) }
                 item { Spacer(Modifier.height(14.dp)) }
                 menuAndReviewItems(
                     isFood = isFood,
@@ -564,8 +847,16 @@ fun PlaceDetailScreen(
                     filteredReviews = filteredReviews,
                     reviewFilter = reviewFilter,
                     onSelectReviewFilter = { reviewFilter = it },
+                    travelLinks = travelLinks,
+                    latestDiagnostic = latestDiagnostic,
+                    isOffline = networkStatus.effectiveOffline,
                     onOpenMenuPrefs = onOpenMenuPrefs,
-                    onOpenSandboxUrl = { sandboxUrl = it }
+                    onOpenSandboxUrl = { sandboxUrl = it },
+                    onOpenWebsiteDialog = {
+                        websiteDraft = place.website
+                        websiteError = null
+                        showWebsiteDialog = true
+                    }
                 )
             }
         }
@@ -584,15 +875,21 @@ private fun DetailHeroBanner(
     bannerRes: Int,
     prefs: AppPreferences,
     cappedForWide: Boolean,
+    shortHeight: Boolean,
     onBack: () -> Unit,
     onToggleSave: () -> Unit
 ) {
     var remoteFailed by remember(place.imageUrl) { mutableStateOf(false) }
+    val heroHeight = when {
+        shortHeight -> 175.dp
+        cappedForWide -> 250.dp
+        else -> 240.dp
+    }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 190.dp, max = if (cappedForWide) 250.dp else 260.dp)
-            .aspectRatio(if (cappedForWide) 16f / 8f else 16f / 9f)
+            .height(heroHeight)
+            .clipToBounds()
     ) {
         GuardedDrawableImage(
             drawableRes = bannerRes,
@@ -672,12 +969,17 @@ private fun DetailHeroBanner(
             Text(
                 text = buildString {
                     append(Formatters.distance(place.distanceKm, prefs.distanceUnit))
-                    append(" · ")
-                    append(String.format(Locale.US, "%.1f★", place.ratingSignal))
-                    if (place.googleRatingCount > 0) {
-                        append(String.format(Locale.US, " (%,d Google reviews)", place.googleRatingCount))
+                    if (place.ratingSignal > 0f) {
+                        append(" · ")
+                        if (place.googleRatingCount > 0) {
+                            append(String.format(Locale.US, "%.1f★ (%,d Google %s)", place.ratingSignal, place.googleRatingCount, if (place.googleRatingCount == 1) "review" else "reviews"))
+                        } else if (place.reviewCount > 0) {
+                            append(String.format(Locale.US, "%.1f★ (%d %s)", place.ratingSignal, place.reviewCount, if (place.reviewCount == 1) "source" else "sources"))
+                        } else {
+                            append(String.format(Locale.US, "Info %.1f", place.ratingSignal))
+                        }
                     } else if (place.reviewCount > 0) {
-                        append(" (${place.reviewCount} sources)")
+                        append(" · ${place.reviewCount} ${if (place.reviewCount == 1) "source" else "sources"}")
                     }
                 },
                 style = MaterialTheme.typography.bodySmall,
@@ -698,8 +1000,12 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
     filteredReviews: List<ReviewSnippetEntity>,
     reviewFilter: ReviewSourceFilter,
     onSelectReviewFilter: (ReviewSourceFilter) -> Unit,
+    travelLinks: List<TravelPlatformLink>,
+    latestDiagnostic: ScoutLogEntity?,
+    isOffline: Boolean,
     onOpenMenuPrefs: () -> Unit,
-    onOpenSandboxUrl: (String) -> Unit
+    onOpenSandboxUrl: (String) -> Unit,
+    onOpenWebsiteDialog: () -> Unit
 ) {
     // Menu Section
     if (isFood || allMenus.isNotEmpty()) {
@@ -754,9 +1060,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                             label = { Text("${mode.label} ($count)") },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = when (mode) {
-                                    MenuFilterMode.MATCHES -> PositiveEmeraldContainer
+                                    MenuFilterMode.MATCHES -> positiveContainerColor()
                                     MenuFilterMode.CAUTION -> MaterialTheme.colorScheme.errorContainer
                                     MenuFilterMode.ALL -> MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                selectedLabelColor = when (mode) {
+                                    MenuFilterMode.MATCHES -> positiveContentColor()
+                                    MenuFilterMode.CAUTION -> MaterialTheme.colorScheme.onErrorContainer
+                                    MenuFilterMode.ALL -> MaterialTheme.colorScheme.onSecondaryContainer
                                 }
                             ),
                             modifier = Modifier
@@ -777,20 +1088,65 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     shape = RoundedCornerShape(14.dp)
                 ) {
-                    Text(
-                        text = if (allMenus.isEmpty()) {
-                            "No menu items extracted yet. Tap 'Refresh Menu & Reviews' online to scan the venue website, /menu sub-page, Schema.org menu, and dish mentions inside Google & web reviews."
-                        } else {
-                            "No dishes match the selected '${menuFilter.label}' filter."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(14.dp)
-                    )
+                    if (allMenus.isEmpty()) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    place.website.isBlank() && place.menuUrl.isBlank() ->
+                                        "No menu listed in OpenStreetMap for this venue. Add its official website URL or open a dining site below and tap 'Save Details' in the Sandbox Browser."
+                                    latestDiagnostic?.message?.contains("bot-verification", ignoreCase = true) == true ->
+                                        "The venue website blocked automated extraction with a bot check. Open it or a dining site below in the Sandbox Browser and tap 'Save Details'."
+                                    else ->
+                                        "No structured dishes were found on the site yet. Tap 'Refresh Menu & Reviews' or browse a dining platform below and tap 'Save Details'."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onOpenWebsiteDialog,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (place.website.isBlank()) "Add Website URL" else "Edit Website URL", style = MaterialTheme.typography.labelMedium)
+                                }
+                                travelLinks.filter { it.id in setOf("zomato", "swiggy", "google_reviews", "eazydiner") }
+                                    .take(3)
+                                    .forEach { link ->
+                                        OutlinedButton(
+                                            onClick = { onOpenSandboxUrl(link.url) },
+                                            enabled = !isOffline,
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 48.dp)
+                                        ) {
+                                            Text(link.label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                        }
+                                    }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "No dishes match the selected '${menuFilter.label}' filter.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
                 }
             }
         } else {
-            items(filteredMenus, key = { it.item.id }) { evaluated ->
+            items(filteredMenus, key = { "menu_${it.item.id}" }) { evaluated ->
                 val item = evaluated.item
                 val hasCaution = evaluated.avoidedHits.isNotEmpty()
                 Card(
@@ -806,7 +1162,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                         width = if (evaluated.isPreferred || hasCaution) 1.25.dp else 1.dp,
                         color = when {
                             hasCaution -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
-                            evaluated.isPreferred -> PositiveEmerald.copy(alpha = 0.55f)
+                            evaluated.isPreferred -> positiveContentColor().copy(alpha = 0.55f)
                             else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                         }
                     )
@@ -846,7 +1202,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                                         text = item.priceText,
                                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                         color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .widthIn(max = 120.dp)
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
                             }
@@ -868,14 +1228,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             if (evaluated.isPreferred) {
-                                Surface(color = PositiveEmeraldContainer, shape = RoundedCornerShape(6.dp)) {
+                                Surface(color = positiveContainerColor(), shape = RoundedCornerShape(6.dp)) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                                     ) {
-                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = PositiveEmerald, modifier = Modifier.size(12.dp))
-                                        Text("Matches prefs", style = MaterialTheme.typography.labelSmall, color = PositiveEmerald)
+                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = positiveContentColor(), modifier = Modifier.size(12.dp))
+                                        Text("Matches prefs", style = MaterialTheme.typography.labelSmall, color = positiveContentColor())
                                     }
                                 }
                             }
@@ -933,6 +1293,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
     if (allReviews.isNotEmpty()) {
         item {
             val googleCount = allReviews.count { it.matchesFilter(ReviewSourceFilter.GOOGLE) }
+            val otaCount = allReviews.count { it.matchesFilter(ReviewSourceFilter.OTA) }
             val webCount = allReviews.count { it.matchesFilter(ReviewSourceFilter.WEB) }
             val communityCount = allReviews.count { it.matchesFilter(ReviewSourceFilter.COMMUNITY) }
             val guideCount = allReviews.count { it.matchesFilter(ReviewSourceFilter.GUIDES) }
@@ -954,15 +1315,16 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column {
+                        val hasRealRating = place.ratingSignal > 0f && (place.googleRatingCount > 0 || place.reviewCount > 0)
                         Text(
-                            text = String.format(Locale.US, "%.1f ★", place.ratingSignal),
+                            text = if (hasRealRating) String.format(Locale.US, "%.1f ★", place.ratingSignal) else "$positivePct% +",
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = if (place.googleRatingCount > 0) {
-                                String.format(Locale.US, "%,d Google ratings", place.googleRatingCount)
+                                String.format(Locale.US, "%,d Google %s", place.googleRatingCount, if (place.googleRatingCount == 1) "rating" else "ratings")
                             } else "$positivePct% positive tone",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -973,9 +1335,10 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (googleCount > 0) SourcePill("Google $googleCount", PositiveEmeraldContainer, PositiveEmerald)
+                        if (googleCount > 0) SourcePill("Google $googleCount", positiveContainerColor(), positiveContentColor())
+                        if (otaCount > 0) SourcePill("OTA $otaCount", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
                         if (webCount > 0) SourcePill("Web $webCount", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
-                        if (communityCount > 0) SourcePill("Reddit $communityCount", WarningGoldContainer, WarningGold)
+                        if (communityCount > 0) SourcePill("Reddit $communityCount", warningContainerColor(), warningContentColor())
                         if (guideCount > 0) SourcePill("Guides $guideCount", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
                     }
                 }
@@ -1013,25 +1376,76 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                Text(
-                    text = if (allReviews.isEmpty()) {
-                        "No reviews collated yet. Tap 'Refresh Menu & Reviews' online to pull Google Reviews (when configured), TripAdvisor/Yelp/web reviews, Reddit, Wikipedia, and Wikivoyage."
-                    } else {
-                        "No reviews in the '${reviewFilter.label}' filter."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(14.dp)
-                )
+                if (allReviews.isEmpty()) {
+                    val reasons = buildList {
+                        if (place.website.isBlank() && place.menuUrl.isBlank()) add("no official website on OpenStreetMap")
+                        if (!GooglePlacesClient.isConfigured()) add("Google Places API key is not configured")
+                        if (latestDiagnostic?.message?.contains("bot", ignoreCase = true) == true ||
+                            latestDiagnostic?.message?.contains("202") == true ||
+                            latestDiagnostic?.message?.contains("403") == true
+                        ) {
+                            add("public search/review sites blocked headless scraping")
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("No public reviews extracted automatically yet")
+                                if (reasons.isNotEmpty()) append(" (${reasons.joinToString(" · ")})")
+                                append(". Open a site below in the Sandbox Browser and tap 'Save Details' to store reviews offline.")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            travelLinks.take(3).forEach { link ->
+                                OutlinedButton(
+                                    onClick = { onOpenSandboxUrl(link.url) },
+                                    enabled = !isOffline,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text(link.label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                }
+                            }
+                            if (place.website.isBlank()) {
+                                OutlinedButton(
+                                    onClick = onOpenWebsiteDialog,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Add Website", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "No reviews in the '${reviewFilter.label}' filter.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
             }
         }
     } else {
-        items(filteredReviews, key = { it.id }) { rev ->
+        items(filteredReviews, key = { "review_${it.id}" }) { rev ->
             val isPositive = rev.sentiment >= 0.1f
             val (badgeBg, badgeFg) = when (rev.sourceType) {
-                "GOOGLE" -> PositiveEmeraldContainer to PositiveEmerald
+                "GOOGLE" -> positiveContainerColor() to positiveContentColor()
+                "OTA" -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
                 "TRIPADVISOR", "YELP", "WEB" -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
-                "REDDIT" -> WarningGoldContainer to WarningGold
+                "REDDIT" -> warningContainerColor() to warningContentColor()
                 else -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
             }
             Card(
@@ -1065,7 +1479,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                             }
                         }
                         Surface(
-                            color = if (isPositive) PositiveEmeraldContainer else WarningGoldContainer,
+                            color = if (isPositive) positiveContainerColor() else warningContainerColor(),
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Row(
@@ -1076,14 +1490,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                                 Icon(
                                     imageVector = if (isPositive) Icons.Rounded.ThumbUp else Icons.Rounded.ThumbDown,
                                     contentDescription = null,
-                                    tint = if (isPositive) PositiveEmerald else WarningGold,
+                                    tint = if (isPositive) positiveContentColor() else warningContentColor(),
                                     modifier = Modifier.size(11.dp)
                                 )
                                 Text(
                                     text = rev.rating?.let { String.format(Locale.US, "%.1f/5", it) }
                                         ?: if (isPositive) "Positive" else "Mixed",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPositive) PositiveEmerald else WarningGold
+                                    color = if (isPositive) positiveContentColor() else warningContentColor()
                                 )
                             }
                         }
@@ -1106,6 +1520,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.menuAndReviewItems(
                         Spacer(Modifier.height(4.dp))
                         OutlinedButton(
                             onClick = { onOpenSandboxUrl(rev.sourceUrl) },
+                            enabled = !isOffline,
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))

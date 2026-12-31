@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,7 +15,7 @@ interface PlaceDao {
     @Query("SELECT * FROM places WHERE category = :category ORDER BY distanceKm ASC")
     fun observeByCategory(category: String): Flow<List<PlaceEntity>>
 
-    @Query("SELECT * FROM places WHERE isSaved = 1 ORDER BY name ASC")
+    @Query("SELECT * FROM places WHERE isSaved = 1 ORDER BY name COLLATE NOCASE ASC")
     fun observeSavedPlaces(): Flow<List<PlaceEntity>>
 
     @Query("SELECT * FROM places WHERE id = :id")
@@ -29,10 +30,11 @@ interface PlaceDao {
     @Query("SELECT * FROM places WHERE isSaved = 1")
     suspend fun getSavedPlacesSnapshot(): List<PlaceEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // @Upsert uses INSERT ... ON CONFLICT DO UPDATE so FK CASCADE never wipes cached menus/reviews
+    @Upsert
     suspend fun upsertPlaces(places: List<PlaceEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertPlace(place: PlaceEntity)
 
     @Query("UPDATE places SET isSaved = :saved WHERE id = :id")
@@ -50,6 +52,9 @@ interface PlaceDao {
 
     @Query("UPDATE places SET imageUrl = :imageUrl WHERE id = :id AND (imageUrl = '' OR :overwrite = 1)")
     suspend fun updatePlaceImage(id: String, imageUrl: String, overwrite: Boolean = false)
+
+    @Query("UPDATE places SET website = :website WHERE id = :id")
+    suspend fun updatePlaceWebsite(id: String, website: String)
 
     @Query(
         """
@@ -82,6 +87,9 @@ interface PlaceDao {
     @Query("DELETE FROM places WHERE isSaved = 0 AND areaKey = :areaKey")
     suspend fun clearUnsavedForArea(areaKey: String)
 
+    @Query("DELETE FROM places WHERE isSaved = 0 AND category IN ('WASHROOM', 'FUEL', 'REST_AREA', 'SHOPPING', 'MEDICAL', 'PARKING')")
+    suspend fun clearUnsavedPitStops()
+
     @Query("DELETE FROM places WHERE isSaved = 0")
     suspend fun clearAllUnsaved()
 
@@ -91,7 +99,7 @@ interface PlaceDao {
 
 @Dao
 interface MenuDao {
-    @Query("SELECT * FROM menu_items WHERE placeId = :placeId ORDER BY section ASC, name ASC")
+    @Query("SELECT * FROM menu_items WHERE placeId = :placeId ORDER BY section COLLATE NOCASE ASC, name COLLATE NOCASE ASC")
     fun observeMenuForPlace(placeId: String): Flow<List<MenuItemEntity>>
 
     @Query("SELECT * FROM menu_items WHERE placeId = :placeId")
@@ -175,8 +183,14 @@ interface ScoutLogDao {
     @Query("SELECT * FROM scout_logs ORDER BY timestamp DESC LIMIT 180")
     fun observeRecentLogs(): Flow<List<ScoutLogEntity>>
 
+    @Query("SELECT * FROM scout_logs WHERE target = :target ORDER BY timestamp DESC LIMIT 12")
+    fun observeRecentLogsForTarget(target: String): Flow<List<ScoutLogEntity>>
+
     @Insert
     suspend fun insert(log: ScoutLogEntity)
+
+    @Query("DELETE FROM scout_logs WHERE id NOT IN (SELECT id FROM scout_logs ORDER BY timestamp DESC LIMIT 500)")
+    suspend fun pruneOldLogs()
 
     @Query("DELETE FROM scout_logs")
     suspend fun clearAll()
@@ -227,13 +241,13 @@ interface ItineraryDao {
     @Query("SELECT * FROM itinerary_items WHERE tripId = :tripId AND dayIndex = :dayIndex ORDER BY startMinuteOfDay ASC, sortOrder ASC")
     suspend fun getItemsForDaySnapshot(tripId: Long, dayIndex: Int): List<ItineraryItemEntity>
 
-    @Query("SELECT * FROM itinerary_items WHERE tripId = :tripId ORDER BY dayIndex ASC, startMinuteOfDay ASC")
+    @Query("SELECT * FROM itinerary_items WHERE tripId = :tripId ORDER BY dayIndex ASC, startMinuteOfDay ASC, sortOrder ASC")
     suspend fun getItemsForTripSnapshot(tripId: Long): List<ItineraryItemEntity>
 
     @Query("SELECT * FROM itinerary_items WHERE id = :id")
     suspend fun getItemById(id: Long): ItineraryItemEntity?
 
-    @Query("SELECT * FROM itinerary_items ORDER BY tripId ASC, dayIndex ASC, startMinuteOfDay ASC")
+    @Query("SELECT * FROM itinerary_items ORDER BY tripId ASC, dayIndex ASC, startMinuteOfDay ASC, sortOrder ASC")
     suspend fun getAllItemsSnapshot(): List<ItineraryItemEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -251,7 +265,7 @@ interface ItineraryDao {
 
 @Dao
 interface PackingDao {
-    @Query("SELECT * FROM packing_items WHERE tripId = :tripId ORDER BY category ASC, isEssential DESC, isPacked ASC, name ASC")
+    @Query("SELECT * FROM packing_items WHERE tripId = :tripId ORDER BY category COLLATE NOCASE ASC, isEssential DESC, isPacked ASC, name COLLATE NOCASE ASC")
     fun observeForTrip(tripId: Long): Flow<List<PackingItemEntity>>
 
     @Query("SELECT * FROM packing_items WHERE tripId = :tripId")
@@ -293,22 +307,121 @@ interface ExpenseDao {
     @Query("SELECT * FROM expenses WHERE tripId = :tripId ORDER BY dayIndex ASC, spentAt DESC")
     suspend fun getForTripSnapshot(tripId: Long): List<ExpenseEntity>
 
+    @Query("SELECT * FROM expenses WHERE id = :id")
+    suspend fun getById(id: Long): ExpenseEntity?
+
+    @Query("SELECT * FROM expenses WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<Long>): List<ExpenseEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(expense: ExpenseEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(expenses: List<ExpenseEntity>)
+
     @Query("DELETE FROM expenses WHERE id = :id")
     suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM expenses WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 
     @Query("DELETE FROM expenses WHERE tripId = :tripId")
     suspend fun clearForTrip(tripId: Long)
 }
 
 @Dao
+interface TripMemberDao {
+    @Query("SELECT * FROM trip_members WHERE tripId = :tripId ORDER BY isSelf DESC, name COLLATE NOCASE ASC")
+    fun observeForTrip(tripId: Long): Flow<List<TripMemberEntity>>
+
+    @Query("SELECT * FROM trip_members WHERE tripId = :tripId ORDER BY isSelf DESC, name COLLATE NOCASE ASC")
+    suspend fun getForTripSnapshot(tripId: Long): List<TripMemberEntity>
+
+    @Query("SELECT * FROM trip_members WHERE id = :id")
+    suspend fun getById(id: Long): TripMemberEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(member: TripMemberEntity): Long
+
+    @Query("UPDATE trip_members SET isSelf = 0 WHERE tripId = :tripId AND id != :keepId")
+    suspend fun clearOtherSelfFlags(tripId: Long, keepId: Long)
+
+    @Query("DELETE FROM trip_members WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM trip_members WHERE tripId = :tripId")
+    suspend fun clearForTrip(tripId: Long)
+}
+
+@Dao
+interface TollDao {
+    @Query("SELECT * FROM toll_checkpoints WHERE tripId = :tripId OR tripId = 0 ORDER BY isAutoTrackEnabled DESC, name COLLATE NOCASE ASC")
+    fun observeCheckpointsForTrip(tripId: Long): Flow<List<TollCheckpointEntity>>
+
+    @Query("SELECT * FROM toll_checkpoints ORDER BY isAutoTrackEnabled DESC, name COLLATE NOCASE ASC")
+    fun observeAllCheckpoints(): Flow<List<TollCheckpointEntity>>
+
+    @Query("SELECT * FROM toll_checkpoints WHERE tripId = :tripId OR tripId = 0 ORDER BY name COLLATE NOCASE ASC")
+    suspend fun getCheckpointsForTripOrGlobal(tripId: Long): List<TollCheckpointEntity>
+
+    @Query("SELECT * FROM toll_checkpoints WHERE id = :id")
+    suspend fun getCheckpointById(id: Long): TollCheckpointEntity?
+
+    @Query("SELECT * FROM toll_checkpoints WHERE osmId = :osmId AND tripId = :tripId LIMIT 1")
+    suspend fun getCheckpointByOsmId(osmId: String, tripId: Long): TollCheckpointEntity?
+
+    @Upsert
+    suspend fun upsertCheckpoint(checkpoint: TollCheckpointEntity): Long
+
+    @Upsert
+    suspend fun upsertCheckpoints(checkpoints: List<TollCheckpointEntity>)
+
+    @Query("UPDATE toll_checkpoints SET isAutoTrackEnabled = :enabled WHERE id = :id")
+    suspend fun setCheckpointAutoTrack(id: Long, enabled: Boolean)
+
+    @Query("UPDATE toll_checkpoints SET lastCrossedAt = :timestamp WHERE id = :id")
+    suspend fun updateCheckpointLastCrossed(id: Long, timestamp: Long)
+
+    @Query("UPDATE toll_checkpoints SET feeAmount = :feeAmount, currencyCode = :currencyCode, vehicleClass = :vehicleClass, isEstimated = 0 WHERE id = :id")
+    suspend fun updateCheckpointTariff(id: Long, feeAmount: Double, currencyCode: String, vehicleClass: String)
+
+    @Query("DELETE FROM toll_checkpoints WHERE id = :id")
+    suspend fun deleteCheckpoint(id: Long)
+
+    @Query("DELETE FROM toll_checkpoints WHERE tripId = :tripId")
+    suspend fun clearCheckpointsForTrip(tripId: Long)
+
+    @Query("SELECT * FROM toll_crossing_events WHERE tripId = :tripId ORDER BY crossedAt DESC, id DESC")
+    fun observeCrossingsForTrip(tripId: Long): Flow<List<TollCrossingEventEntity>>
+
+    @Query("SELECT * FROM toll_crossing_events WHERE tripId = :tripId ORDER BY crossedAt DESC, id DESC")
+    suspend fun getCrossingsForTripSnapshot(tripId: Long): List<TollCrossingEventEntity>
+
+    @Query("SELECT * FROM toll_crossing_events WHERE id = :id")
+    suspend fun getCrossingById(id: Long): TollCrossingEventEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertCrossing(event: TollCrossingEventEntity): Long
+
+    @Query("UPDATE toll_crossing_events SET status = :status, linkedExpenseId = :linkedExpenseId WHERE id = :id")
+    suspend fun updateCrossingStatus(id: Long, status: String, linkedExpenseId: Long?)
+
+    @Query("UPDATE toll_crossing_events SET feeAmount = :feeAmount, currencyCode = :currencyCode, isEstimated = 0 WHERE id = :id")
+    suspend fun updateCrossingFee(id: Long, feeAmount: Double, currencyCode: String)
+
+    @Query("DELETE FROM toll_crossing_events WHERE id = :id")
+    suspend fun deleteCrossing(id: Long)
+
+    @Query("DELETE FROM toll_crossing_events WHERE tripId = :tripId")
+    suspend fun clearCrossingsForTrip(tripId: Long)
+}
+
+@Dao
 interface CurrencyRateDao {
-    @Query("SELECT * FROM currency_rates ORDER BY code ASC")
+    @Query("SELECT * FROM currency_rates ORDER BY code COLLATE NOCASE ASC")
     fun observeAll(): Flow<List<CurrencyRateEntity>>
 
-    @Query("SELECT * FROM currency_rates ORDER BY code ASC")
+    @Query("SELECT * FROM currency_rates ORDER BY code COLLATE NOCASE ASC")
     suspend fun getAllSnapshot(): List<CurrencyRateEntity>
 
     @Query("SELECT COUNT(*) FROM currency_rates")

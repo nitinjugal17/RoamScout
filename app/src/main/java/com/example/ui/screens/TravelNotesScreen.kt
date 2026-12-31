@@ -20,13 +20,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.PushPin
@@ -68,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,10 +89,10 @@ import com.example.data.local.TravelNoteEntity
 import com.example.data.local.TripEntity
 import com.example.data.notes.NoteTemplate
 import com.example.data.notes.TravelNoteCatalog
-import com.example.ui.theme.PositiveEmerald
-import com.example.ui.theme.PositiveEmeraldContainer
-import com.example.ui.theme.SignalCrimson
-import com.example.ui.theme.WarningGold
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -108,9 +113,9 @@ fun TravelNotesScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var search by remember { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf(FILTER_ALL) }
-    var showEditorSheet by remember { mutableStateOf(false) }
+    var search by rememberSaveable { mutableStateOf("") }
+    var selectedFilter by rememberSaveable { mutableStateOf(FILTER_ALL) }
+    var showEditorSheet by rememberSaveable { mutableStateOf(false) }
     var editingNote by remember { mutableStateOf<TravelNoteEntity?>(null) }
     var pendingTemplate by remember { mutableStateOf<NoteTemplate?>(null) }
 
@@ -198,7 +203,11 @@ fun TravelNotesScreen(
                                     putExtra(Intent.EXTRA_SUBJECT, "Roam Scout Travel Notes")
                                     putExtra(Intent.EXTRA_TEXT, text)
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Share Travel Notes"))
+                                runCatching {
+                                    context.startActivity(Intent.createChooser(intent, "Share Travel Notes"))
+                                }.onFailure {
+                                    Toast.makeText(context, "No app available to share notes", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                         modifier = Modifier.testTag("notes_share_button")
@@ -229,10 +238,10 @@ fun TravelNotesScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(Icons.Rounded.OfflinePin, contentDescription = null, tint = PositiveEmerald, modifier = Modifier.size(18.dp))
+                                Icon(Icons.Rounded.OfflinePin, contentDescription = null, tint = positiveContentColor(), modifier = Modifier.size(18.dp))
                                 Text(
                                     text = if (notes.isEmpty()) "Always available offline"
-                                    else "${notes.size} note(s) saved locally · $pinnedCount pinned",
+                                    else "${notes.size} ${if (notes.size == 1) "note" else "notes"} saved locally · $pinnedCount pinned",
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
@@ -337,10 +346,7 @@ fun TravelNotesScreen(
                                 selected = selectedFilter == cat,
                                 onClick = { selectedFilter = if (selectedFilter == cat) FILTER_ALL else cat },
                                 label = { Text("$cat ($count)") },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = noteCategoryColor(cat),
-                                    selectedLabelColor = Color.White
-                                ),
+                                colors = noteCategoryChipColors(cat),
                                 modifier = Modifier.heightIn(min = 48.dp)
                             )
                         }
@@ -402,13 +408,18 @@ fun TravelNotesScreen(
                         onEdit = { editingNote = note },
                         onTogglePin = { onTogglePinned(note.id, note.isPinned) },
                         onCopyCode = { code ->
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText(note.title, code))
-                            Toast.makeText(context, "Copied $code", Toast.LENGTH_SHORT).show()
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newPlainText(note.title, code))
+                                Toast.makeText(context, "Copied $code", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Clipboard unavailable", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         onDial = { phone ->
                             val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
-                            context.startActivity(dialIntent)
+                            runCatching { context.startActivity(dialIntent) }
+                                .onFailure { Toast.makeText(context, "No dialer app available on this device", Toast.LENGTH_SHORT).show() }
                         }
                     )
                 }
@@ -512,9 +523,9 @@ private fun TravelNoteCard(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (note.category == TravelNoteCatalog.CAT_EMERGENCY) {
-                        SignalCrimson.copy(alpha = 0.1f)
+                        MaterialTheme.colorScheme.errorContainer
                     } else {
-                        PositiveEmeraldContainer.copy(alpha = 0.7f)
+                        positiveContainerColor()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -530,18 +541,21 @@ private fun TravelNoteCard(
                         Text(
                             text = note.referenceCode,
                             style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = if (note.category == TravelNoteCatalog.CAT_EMERGENCY) SignalCrimson else PositiveEmerald,
+                            color = if (note.category == TravelNoteCatalog.CAT_EMERGENCY) MaterialTheme.colorScheme.onErrorContainer else positiveContentColor(),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                         Row {
+                            val refFg = if (note.category == TravelNoteCatalog.CAT_EMERGENCY) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else positiveContentColor()
                             if (canDial) {
                                 IconButton(onClick = { onDial(note.referenceCode) }) {
                                     Icon(
                                         Icons.Rounded.Call,
                                         contentDescription = "Dial number",
-                                        tint = SignalCrimson,
+                                        tint = refFg,
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
@@ -550,7 +564,7 @@ private fun TravelNoteCard(
                                 Icon(
                                     Icons.Rounded.ContentCopy,
                                     contentDescription = "Copy code",
-                                    tint = if (note.category == TravelNoteCatalog.CAT_EMERGENCY) SignalCrimson else PositiveEmerald,
+                                    tint = refFg,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -608,7 +622,11 @@ private fun AddEditTravelNoteSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
+                .widthIn(max = 640.dp)
                 .fillMaxWidth()
+                .align(Alignment.CenterHorizontally)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -628,10 +646,7 @@ private fun AddEditTravelNoteSheet(
                         selected = category == cat,
                         onClick = { category = cat },
                         label = { Text(cat) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = noteCategoryColor(cat),
-                            selectedLabelColor = Color.White
-                        ),
+                        colors = noteCategoryChipColors(cat),
                         modifier = Modifier.heightIn(min = 48.dp)
                     )
                 }
@@ -640,7 +655,7 @@ private fun AddEditTravelNoteSheet(
             OutlinedTextField(
                 value = title,
                 onValueChange = { title = it },
-                label = { Text("Title") },
+                label = { Text("Title (required)") },
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
@@ -685,7 +700,7 @@ private fun AddEditTravelNoteSheet(
                     onSave(category, title, content, referenceCode, isPinned)
                     onDismiss()
                 },
-                enabled = title.isNotBlank() || content.isNotBlank() || referenceCode.isNotBlank(),
+                enabled = title.isNotBlank(),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -716,13 +731,42 @@ private fun AddEditTravelNoteSheet(
 @Composable
 private fun noteCategoryColor(category: String): Color {
     return when (category) {
-        TravelNoteCatalog.CAT_EMERGENCY -> SignalCrimson
-        TravelNoteCatalog.CAT_RESERVATION -> PositiveEmerald
+        TravelNoteCatalog.CAT_EMERGENCY -> MaterialTheme.colorScheme.error
+        TravelNoteCatalog.CAT_RESERVATION -> positiveContentColor()
         TravelNoteCatalog.CAT_CUSTOMS -> MaterialTheme.colorScheme.secondary
         TravelNoteCatalog.CAT_TRANSPORT -> MaterialTheme.colorScheme.tertiary
-        TravelNoteCatalog.CAT_PHRASES -> WarningGold
+        TravelNoteCatalog.CAT_PHRASES -> warningContentColor()
         else -> MaterialTheme.colorScheme.primary
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun noteCategoryChipColors(category: String) = when (category) {
+    TravelNoteCatalog.CAT_EMERGENCY -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.errorContainer,
+        selectedLabelColor = MaterialTheme.colorScheme.onErrorContainer
+    )
+    TravelNoteCatalog.CAT_RESERVATION -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = positiveContainerColor(),
+        selectedLabelColor = positiveContentColor()
+    )
+    TravelNoteCatalog.CAT_CUSTOMS -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.secondary,
+        selectedLabelColor = MaterialTheme.colorScheme.onSecondary
+    )
+    TravelNoteCatalog.CAT_TRANSPORT -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.tertiary,
+        selectedLabelColor = MaterialTheme.colorScheme.onTertiary
+    )
+    TravelNoteCatalog.CAT_PHRASES -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = warningContainerColor(),
+        selectedLabelColor = warningContentColor()
+    )
+    else -> FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.colorScheme.primary,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+    )
 }
 
 private fun noteCategoryIcon(category: String): ImageVector {

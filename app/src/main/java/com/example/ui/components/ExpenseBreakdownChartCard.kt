@@ -27,11 +27,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.DirectionsTransit
 import androidx.compose.material.icons.rounded.DonutLarge
 import androidx.compose.material.icons.rounded.Museum
-import androidx.compose.material.icons.rounded.ReceiptLong
 import androidx.compose.material.icons.rounded.Restaurant
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -82,7 +82,7 @@ private enum class SpendBucket(val label: String, val icon: ImageVector) {
     DINING("Dining", Icons.Rounded.Restaurant),
     ACTIVITIES("Activities", Icons.Rounded.Museum),
     TRANSPORT("Transport", Icons.Rounded.DirectionsTransit),
-    OTHER("Other", Icons.Rounded.ReceiptLong)
+    OTHER("Other", Icons.AutoMirrored.Rounded.ReceiptLong)
 }
 
 private data class BucketSlice(
@@ -96,7 +96,7 @@ private data class BucketSlice(
 private fun bucketForCategory(category: String): SpendBucket = when (category) {
     "Food & Dining" -> SpendBucket.DINING
     "Sightseeing" -> SpendBucket.ACTIVITIES
-    "Transport" -> SpendBucket.TRANSPORT
+    "Transport", "Tolls & Fees" -> SpendBucket.TRANSPORT
     else -> SpendBucket.OTHER
 }
 

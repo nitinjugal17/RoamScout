@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -80,6 +81,12 @@ import com.example.ui.theme.PositiveEmerald
 import com.example.ui.theme.PositiveEmeraldContainer
 import com.example.ui.theme.WarningGold
 import com.example.ui.theme.WarningGoldContainer
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
+import com.example.ui.theme.slateBannerContainerColor
+import com.example.ui.theme.slateBannerContentColor
+import com.example.ui.theme.warningContainerColor
+import com.example.ui.theme.warningContentColor
 
 @Composable
 fun ScoutLabScreen(
@@ -93,12 +100,14 @@ fun ScoutLabScreen(
     onRunDeepScout: () -> Unit,
     onResetCircuitBreakers: () -> Unit,
     onClearLogs: () -> Unit,
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
     var sandboxUrl by remember { mutableStateOf<String?>(null) }
     var showUrlPrompt by remember { mutableStateOf(false) }
     var urlInput by remember { mutableStateOf("https://en.m.wikipedia.org/wiki/Special:Nearby") }
+    var urlError by remember { mutableStateOf<String?>(null) }
     var selectedLogFilter by remember { mutableStateOf<LogStatus?>(null) }
 
     val filteredLogs = remember(logs, selectedLogFilter) {
@@ -108,13 +117,21 @@ fun ScoutLabScreen(
 
     if (showUrlPrompt) {
         AlertDialog(
-            onDismissRequest = { showUrlPrompt = false },
+            onDismissRequest = {
+                urlError = null
+                showUrlPrompt = false
+            },
             title = { Text("Inspect URL in Sandbox") },
             text = {
                 OutlinedTextField(
                     value = urlInput,
-                    onValueChange = { urlInput = it },
+                    onValueChange = {
+                        urlInput = it
+                        urlError = null
+                    },
                     label = { Text("HTTPS or HTTP URL") },
+                    isError = urlError != null,
+                    supportingText = urlError?.let { msg -> { Text(msg) } },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -124,12 +141,18 @@ fun ScoutLabScreen(
                     val trimmed = urlInput.trim()
                     if (trimmed.startsWith("https://", true) || trimmed.startsWith("http://", true)) {
                         sandboxUrl = trimmed
+                        urlError = null
+                        showUrlPrompt = false
+                    } else {
+                        urlError = "Enter a valid http:// or https:// URL"
                     }
-                    showUrlPrompt = false
                 }) { Text("Open Sandbox") }
             },
             dismissButton = {
-                TextButton(onClick = { showUrlPrompt = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    urlError = null
+                    showUrlPrompt = false
+                }) { Text("Cancel") }
             }
         )
     }
@@ -152,13 +175,23 @@ fun ScoutLabScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Column {
-                Text("Obscura Scout Lab", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "Hardened isolated WebView extraction runner & live telemetry",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (onBack != null) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("scout_back_button")) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Obscura Scout Lab", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        "Hardened isolated WebView extraction runner & live telemetry",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -177,7 +210,7 @@ fun ScoutLabScreen(
 
             Card(
                 shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiary),
+                colors = CardDefaults.cardColors(containerColor = slateBannerContainerColor()),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Box(modifier = Modifier.fillMaxWidth()) {
@@ -216,7 +249,7 @@ fun ScoutLabScreen(
                                 Text(
                                     text = if (prefs.remoteObscuraEnabled) "Remote Obscura Bridge" else "On-Device Sandbox",
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onTertiary
+                                    color = slateBannerContentColor()
                                 )
                             }
                             Surface(
@@ -425,8 +458,8 @@ private fun StatTile(label: String, value: String) {
 private fun LogRow(log: ScoutLogEntity, modifier: Modifier = Modifier) {
     val status = runCatching { LogStatus.valueOf(log.status) }.getOrDefault(LogStatus.INFO)
     val (bg, fg, icon) = when (status) {
-        LogStatus.SUCCESS -> Triple(PositiveEmeraldContainer, PositiveEmerald, Icons.Rounded.CheckCircle)
-        LogStatus.WARNING -> Triple(WarningGoldContainer, WarningGold, Icons.Rounded.Warning)
+        LogStatus.SUCCESS -> Triple(positiveContainerColor(), positiveContentColor(), Icons.Rounded.CheckCircle)
+        LogStatus.WARNING -> Triple(warningContainerColor(), warningContentColor(), Icons.Rounded.Warning)
         LogStatus.ERROR -> Triple(MaterialTheme.colorScheme.error.copy(alpha = 0.14f), MaterialTheme.colorScheme.error, Icons.Rounded.Error)
         LogStatus.INFO -> Triple(MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.primary, Icons.Rounded.Info)
     }

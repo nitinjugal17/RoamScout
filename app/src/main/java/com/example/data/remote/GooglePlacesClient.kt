@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.BuildConfig
 import com.example.data.local.PlaceEntity
 import com.example.data.local.ReviewSnippetEntity
+import com.example.data.model.AppLanguageCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -86,13 +87,14 @@ class GooglePlacesClient(
         }
         runCatching {
             val radiusMeters = (radiusKm * 1000.0).coerceIn(500.0, 20000.0)
+            val resolvedLang = AppLanguageCatalog.resolveCode(langCode)
             val allPlaces = mutableListOf<PlaceEntity>()
             val allReviews = mutableListOf<ReviewSnippetEntity>()
 
             val touristBody = JSONObject().apply {
                 put("includedTypes", JSONArray(listOf("tourist_attraction", "museum", "art_gallery", "park", "historical_landmark")))
                 put("maxResultCount", 20)
-                put("languageCode", langCode.ifBlank { "en" })
+                put("languageCode", resolvedLang)
                 put(
                     "locationRestriction",
                     JSONObject().put(
@@ -107,7 +109,7 @@ class GooglePlacesClient(
             val foodBody = JSONObject().apply {
                 put("includedTypes", JSONArray(listOf("restaurant", "cafe", "bakery", "bar")))
                 put("maxResultCount", 20)
-                put("languageCode", langCode.ifBlank { "en" })
+                put("languageCode", resolvedLang)
                 put(
                     "locationRestriction",
                     JSONObject().put(
@@ -119,13 +121,40 @@ class GooglePlacesClient(
                 )
             }
 
-            val touristRes = executeNearbyCall(touristBody, "TOURIST", centerLat, centerLon, areaKey, foodSpecs)
-            val foodRes = executeNearbyCall(foodBody, "FOOD", centerLat, centerLon, areaKey, foodSpecs)
+            val stayBody = JSONObject().apply {
+                put("includedTypes", JSONArray(listOf("hotel", "lodging", "resort_hotel", "bed_and_breakfast", "guest_house", "hostel")))
+                put("maxResultCount", 20)
+                put("languageCode", resolvedLang)
+                put(
+                    "locationRestriction",
+                    JSONObject().put(
+                        "circle",
+                        JSONObject()
+                            .put("center", JSONObject().put("latitude", centerLat).put("longitude", centerLon))
+                            .put("radius", radiusMeters)
+                    )
+                )
+            }
 
-            allPlaces.addAll(touristRes.places)
-            allReviews.addAll(touristRes.reviews)
-            allPlaces.addAll(foodRes.places)
-            allReviews.addAll(foodRes.reviews)
+            val touristRes = runCatching { executeNearbyCall(touristBody, "TOURIST", centerLat, centerLon, areaKey, foodSpecs) }
+            val foodRes = runCatching { executeNearbyCall(foodBody, "FOOD", centerLat, centerLon, areaKey, foodSpecs) }
+            val stayRes = runCatching { executeNearbyCall(stayBody, "STAY", centerLat, centerLon, areaKey, foodSpecs) }
+
+            touristRes.getOrNull()?.let {
+                allPlaces.addAll(it.places)
+                allReviews.addAll(it.reviews)
+            }
+            foodRes.getOrNull()?.let {
+                allPlaces.addAll(it.places)
+                allReviews.addAll(it.reviews)
+            }
+            stayRes.getOrNull()?.let {
+                allPlaces.addAll(it.places)
+                allReviews.addAll(it.reviews)
+            }
+            if (touristRes.isFailure && foodRes.isFailure && stayRes.isFailure) {
+                throw touristRes.exceptionOrNull() ?: foodRes.exceptionOrNull() ?: stayRes.exceptionOrNull()!!
+            }
 
             GooglePlacesResult(
                 places = allPlaces.distinctBy { it.id },
@@ -143,10 +172,11 @@ class GooglePlacesClient(
             return@withContext Result.success(null)
         }
         runCatching {
+            val resolvedLang = AppLanguageCatalog.resolveCode(langCode)
             val payload = JSONObject().apply {
                 put("textQuery", "${place.name} ${cityLabel.substringBefore(",")}".trim())
                 put("pageSize", 1)
-                put("languageCode", langCode.ifBlank { "en" })
+                put("languageCode", resolvedLang)
                 put(
                     "locationBias",
                     JSONObject().put(
@@ -198,7 +228,7 @@ class GooglePlacesClient(
                     userRatingCount = obj.optInt("userRatingCount", 0),
                     websiteUri = obj.optString("websiteUri").trim(),
                     googleMapsUri = mapsUri,
-                    openingHours = if (hoursArr != null && hoursArr.length() > 0) hoursArr.optString(0).trim() else "",
+                    openingHours = pickTodayOpeningHours(hoursArr),
                     phone = obj.optString("nationalPhoneNumber").trim(),
                     address = obj.optString("formattedAddress").trim(),
                     priceLevel = formatPriceLevel(obj.optString("priceLevel")),
@@ -206,6 +236,15 @@ class GooglePlacesClient(
                 )
             }
         }
+    }
+
+    private fun pickTodayOpeningHours(hoursArr: JSONArray?): String {
+        if (hoursArr == null || hoursArr.length() == 0) return ""
+        // Google Places weekdayDescriptions are ordered Monday (0) .. Sunday (6)
+        val calDay = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK)
+        val googleIdx = (calDay + 5) % 7
+        val candidate = hoursArr.optString(googleIdx).trim()
+        return candidate.ifBlank { hoursArr.optString(0).trim() }
     }
 
     suspend fun fetchGoogleReviewsForPlace(
@@ -258,11 +297,23 @@ class GooglePlacesClient(
                         for (t in 0 until typesArr.length()) add(typesArr.optString(t))
                     }
                 }
-                val isFood = defaultCategory == "FOOD" || types.any {
+                val isStay = defaultCategory == "STAY" || types.any {
+                    it in setOf("hotel", "lodging", "resort_hotel", "bed_and_breakfast", "guest_house", "hostel", "motel")
+                }
+                val isFood = !isStay && (defaultCategory == "FOOD" || types.any {
                     it.contains("restaurant") || it.contains("cafe") || it.contains("bakery") || it.contains("bar")
+                })
+                val resolvedCat = when {
+                    isStay -> "STAY"
+                    isFood -> "FOOD"
+                    else -> "TOURIST"
                 }
                 val subType = obj.optJSONObject("primaryTypeDisplayName")?.optString("text")?.ifBlank { null }
-                    ?: if (isFood) "Restaurant" else "Attraction"
+                    ?: when (resolvedCat) {
+                        "STAY" -> "Hotel"
+                        "FOOD" -> "Restaurant"
+                        else -> "Attraction"
+                    }
 
                 val cuisine = if (isFood) {
                     types.firstOrNull { it.endsWith("_restaurant") }
@@ -272,7 +323,7 @@ class GooglePlacesClient(
                         .orEmpty()
                 } else ""
 
-                val rating = obj.optDouble("rating", 4.0).toFloat().coerceIn(1.0f, 5.0f)
+                val rating = obj.optDouble("rating", Double.NaN).takeIf { it.isFinite() }?.toFloat()?.coerceIn(1.0f, 5.0f) ?: 0f
                 val userRatingCount = obj.optInt("userRatingCount", 0)
                 val priceLevel = formatPriceLevel(obj.optString("priceLevel"))
                 val editorial = obj.optJSONObject("editorialSummary")?.optString("text")?.trim().orEmpty()
@@ -283,21 +334,20 @@ class GooglePlacesClient(
                 val photoName = obj.optJSONArray("photos")?.optJSONObject(0)?.optString("name").orEmpty()
                 val imageUrl = buildPhotoUrl(photoName)
                 val hoursArr = obj.optJSONObject("regularOpeningHours")?.optJSONArray("weekdayDescriptions")
-                val openingHours = if (hoursArr != null && hoursArr.length() > 0) {
-                    hoursArr.optString(0).trim()
-                } else ""
+                val openingHours = pickTodayOpeningHours(hoursArr)
 
                 val dist = OverpassNominatimClient.distanceKm(centerLat, centerLon, lat, lon)
                 val placeReviews = parseReviewsFromPlaceJson(obj, entityId, fallbackMapsUri = mapsUri)
                 if (editorial.isNotBlank()) {
+                    val sent = if (rating > 0f) ((rating - 3.0f) / 2.0f).coerceIn(-1f, 1f) else 0.1f
                     reviews.add(
                         ReviewSnippetEntity(
                             placeId = entityId,
                             sourceName = "Google Editorial",
                             sourceUrl = mapsUri.ifBlank { website },
                             text = editorial,
-                            rating = rating,
-                            sentiment = ((rating - 3.0f) / 2.0f).coerceIn(-1f, 1f),
+                            rating = rating.takeIf { it > 0f },
+                            sentiment = sent,
                             sourceType = "GOOGLE"
                         )
                     )
@@ -312,7 +362,7 @@ class GooglePlacesClient(
                     PlaceEntity(
                         id = entityId,
                         name = name,
-                        category = if (isFood) "FOOD" else "TOURIST",
+                        category = resolvedCat,
                         subType = subType,
                         lat = lat,
                         lon = lon,
@@ -330,7 +380,7 @@ class GooglePlacesClient(
                         shortDescription = editorial.ifBlank {
                             buildString {
                                 append(subType)
-                                if (userRatingCount > 0) append(" · Google ${String.format(Locale.US, "%.1f", rating)} ($userRatingCount)")
+                                if (rating > 0f && userRatingCount > 0) append(" · Google ${String.format(Locale.US, "%.1f", rating)} ($userRatingCount)")
                                 if (cuisine.isNotBlank()) append(" · $cuisine")
                                 if (priceLevel.isNotBlank()) append(" · $priceLevel")
                             }
@@ -362,7 +412,7 @@ class GooglePlacesClient(
                     ?: r.optJSONObject("originalText")?.optString("text")?.trim()
                     ?: ""
                 if (text.length < 15) continue
-                val rating = r.optDouble("rating", 4.0).toFloat().coerceIn(1f, 5f)
+                val rating = r.optDouble("rating", Double.NaN).takeIf { it.isFinite() }?.toFloat()?.coerceIn(1f, 5f)
                 val author = r.optJSONObject("authorAttribution")?.optString("displayName")?.trim().orEmpty()
                 val timeDesc = r.optString("relativePublishTimeDescription").trim()
                 add(
@@ -372,7 +422,8 @@ class GooglePlacesClient(
                         sourceUrl = mapsUri,
                         text = text.take(480),
                         rating = rating,
-                        sentiment = ((rating - 3.0f) / 2.0f).coerceIn(-1f, 1f),
+                        sentiment = rating?.let { ((it - 3.0f) / 2.0f).coerceIn(-1f, 1f) }
+                            ?: MenuAndReviewEnricher.estimateSentiment(text),
                         authorName = author,
                         relativeTime = timeDesc,
                         sourceType = "GOOGLE"

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,7 +46,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AppPreferences
 import com.example.data.model.FoodSpecsCatalog
-import com.example.ui.theme.PositiveEmerald
+import com.example.ui.theme.positiveContainerColor
+import com.example.ui.theme.positiveContentColor
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -71,10 +73,11 @@ fun MenuPreferencesSheet(
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
                 .widthIn(max = 640.dp)
+                .fillMaxWidth()
                 .align(Alignment.CenterHorizontally)
                 .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 4.dp)
         ) {
             Row(
@@ -126,9 +129,9 @@ fun MenuPreferencesSheet(
                             { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
                         } else null,
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = PositiveEmerald.copy(alpha = 0.16f),
-                            selectedLabelColor = PositiveEmerald,
-                            selectedLeadingIconColor = PositiveEmerald
+                            selectedContainerColor = positiveContainerColor(),
+                            selectedLabelColor = positiveContentColor(),
+                            selectedLeadingIconColor = positiveContentColor()
                         ),
                         modifier = Modifier.testTag("pref_diet_${spec.lowercase().replace(" ", "_")}")
                     )

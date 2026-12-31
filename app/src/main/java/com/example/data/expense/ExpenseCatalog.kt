@@ -17,10 +17,31 @@ object ExpenseCatalog {
         "Food & Dining",
         "Sightseeing",
         "Transport",
+        "Tolls & Fees",
         "Lodging",
         "Shopping",
         "Misc"
     )
+
+    val memberPaletteHex: List<String> = listOf(
+        "#0B5D56",
+        "#E06D2F",
+        "#1E3F4B",
+        "#6A1B9A",
+        "#2E7D32",
+        "#C62828",
+        "#0277BD",
+        "#EF6C00"
+    )
+
+    fun normalizeTags(raw: String): List<String> =
+        raw.split(",", ";")
+            .map { it.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), "-") }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+    fun mergeTags(existing: String, addRaw: String): String =
+        (normalizeTags(existing) + normalizeTags(addRaw)).distinct().joinToString(",")
 
     private val zeroDecimalCurrencies = setOf("JPY", "KRW", "VND", "IDR", "CLP")
 
@@ -45,6 +66,11 @@ object ExpenseCatalog {
         return base
     }
 
+    fun isKnownCurrency(code: String, rates: Map<String, CurrencyRateEntity>): Boolean {
+        val normalized = code.trim().uppercase(Locale.US)
+        return (rates[normalized]?.unitsPerUsd ?: 0.0).let { it.isFinite() && it > 0.0 }
+    }
+
     /**
      * Converts [amount] from [fromCode] to [toCode] using locally stored USD-anchored rates.
      */
@@ -54,12 +80,14 @@ object ExpenseCatalog {
         toCode: String,
         rates: Map<String, CurrencyRateEntity>
     ): Double {
-        val from = fromCode.uppercase(Locale.US)
-        val to = toCode.uppercase(Locale.US)
+        if (!amount.isFinite()) return 0.0
+        val from = fromCode.trim().uppercase(Locale.US)
+        val to = toCode.trim().uppercase(Locale.US)
         if (from == to) return amount
-        val fromRate = rates[from]?.unitsPerUsd?.takeIf { it > 0.0 } ?: return amount
-        val toRate = rates[to]?.unitsPerUsd?.takeIf { it > 0.0 } ?: return amount
-        return (amount / fromRate) * toRate
+        val fromRate = rates[from]?.unitsPerUsd?.takeIf { it.isFinite() && it > 0.0 } ?: return amount
+        val toRate = rates[to]?.unitsPerUsd?.takeIf { it.isFinite() && it > 0.0 } ?: return amount
+        val converted = (amount / fromRate) * toRate
+        return if (converted.isFinite()) converted else 0.0
     }
 
     fun formatMoney(
@@ -67,15 +95,20 @@ object ExpenseCatalog {
         currencyCode: String,
         rates: Map<String, CurrencyRateEntity>
     ): String {
-        val code = currencyCode.uppercase(Locale.US)
+        val safeAmount = if (amount.isFinite()) amount else 0.0
+        val isNegative = safeAmount < -0.0001
+        val absAmount = kotlin.math.abs(safeAmount)
+        val code = currencyCode.trim().uppercase(Locale.US)
         val symbol = rates[code]?.symbol ?: code
         val pattern = if (code in zeroDecimalCurrencies) "%,.0f" else "%,.2f"
-        val formattedNumber = String.format(Locale.US, pattern, amount)
+        val formattedNumber = String.format(Locale.US, pattern, absAmount)
         val needsSpace = symbol.length > 2
-        return if (needsSpace) "$symbol $formattedNumber" else "$symbol$formattedNumber"
+        val core = if (needsSpace) "$symbol $formattedNumber" else "$symbol$formattedNumber"
+        return if (isNegative) "-$core" else core
     }
 
     fun formatRatePreview(rate: Double): String {
+        if (!rate.isFinite() || rate <= 0.0) return "0"
         return when {
             rate >= 100.0 -> String.format(Locale.US, "%.1f", rate)
             rate >= 10.0 -> String.format(Locale.US, "%.2f", rate)
@@ -93,15 +126,17 @@ object ExpenseCatalog {
         val countsByCat = mutableMapOf<String, Int>()
         var grandTotal = 0.0
         expenses.forEach { expense ->
-            val converted = convert(expense.amount, expense.currencyCode, homeCurrency, rates)
-            totalsByCat[expense.category] = (totalsByCat[expense.category] ?: 0.0) + converted
-            countsByCat[expense.category] = (countsByCat[expense.category] ?: 0) + 1
+            val catKey = expense.category.trim().ifBlank { "Misc" }
+            val converted = convert(expense.amount, expense.currencyCode, homeCurrency, rates).coerceAtLeast(0.0)
+            totalsByCat[catKey] = (totalsByCat[catKey] ?: 0.0) + converted
+            countsByCat[catKey] = (countsByCat[catKey] ?: 0) + 1
             grandTotal += converted
         }
-        return categories
+        val orderedKeys = (categories + totalsByCat.keys.filter { it !in categories }.sortedBy { it.lowercase(Locale.ROOT) }).distinct()
+        return orderedKeys
             .mapNotNull { cat ->
                 val total = totalsByCat[cat] ?: return@mapNotNull null
-                val pct = if (grandTotal > 0.0) (total / grandTotal).toFloat() else 0f
+                val pct = if (grandTotal > 0.0) (total / grandTotal).toFloat().coerceIn(0f, 1f) else 0f
                 CategorySpendSummary(
                     category = cat,
                     totalInHome = total,
@@ -109,6 +144,6 @@ object ExpenseCatalog {
                     count = countsByCat[cat] ?: 0
                 )
             }
-            .sortedByDescending { it.totalInHome }
+            .sortedWith(compareByDescending<CategorySpendSummary> { it.totalInHome }.thenBy { it.category.lowercase(Locale.ROOT) })
     }
 }

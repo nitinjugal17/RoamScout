@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -17,9 +16,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,30 +35,34 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.EditLocationAlt
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Hotel
 import androidx.compose.material.icons.rounded.LocalGasStation
 import androidx.compose.material.icons.rounded.Museum
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Restaurant
-import androidx.compose.material.icons.rounded.RestaurantMenu
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Sort
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.TravelExplore
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -69,14 +74,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -84,12 +89,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.data.local.CachedAreaEntity
 import com.example.data.local.PlaceEntity
 import com.example.data.local.SummaryEntity
 import com.example.data.model.AppPreferences
-import com.example.data.model.FoodSpecsCatalog
 import com.example.data.model.NetworkStatus
 import com.example.data.model.ScoutProgress
 import com.example.ui.ExploreFilter
@@ -97,12 +100,16 @@ import com.example.ui.ExploreSort
 import com.example.ui.Formatters
 import com.example.ui.components.AutoSummaryHeroCard
 import com.example.ui.components.CustomFoodSpecDialog
-import com.example.ui.components.GuardedDrawableImage
 import com.example.ui.components.OfflineDataCacheCard
 import com.example.ui.components.PlaceCard
 import com.example.ui.components.PlaceTypeVisuals
-import com.example.ui.components.StatusPill
 
+/**
+ * Streamlined single-window Explore Hub ("one window, one page, one clear option").
+ * Keeps real place cards visible right above the fold while offering effortless 1-tap
+ * Smart Suggestions, instant area switching, Live Tour launch, and a single Tools menu
+ * retaining every feature (Menu Prefs, Offline Cache, Scout Lab, Expenses, Packing, Notes, Settings).
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExploreScreen(
@@ -134,16 +141,20 @@ fun ExploreScreen(
     totalStoredPlaces: Int = totalPlaces,
     onOpenCacheDetails: () -> Unit = {},
     onOpenMenuPrefs: () -> Unit = {},
+    onOpenTools: () -> Unit = onOpenMenuPrefs,
+    globalSavedCount: Int? = null,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    var showCustomFoodDialog by remember { mutableStateOf(false) }
-    var showFoodPrefs by remember { mutableStateOf(prefs.activeFoodSpecs.isNotEmpty() || prefs.customFoodKeyword.isNotBlank()) }
+    var showCustomFoodDialog by rememberSaveable { mutableStateOf(false) }
+    var showBriefDrawer by rememberSaveable { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
 
     val sightsCount = remember(activeAreaPlaces) { activeAreaPlaces.count { it.category == "TOURIST" } }
+    val staysCount = remember(activeAreaPlaces) { activeAreaPlaces.count { it.category == "STAY" } }
     val foodCount = remember(activeAreaPlaces) { activeAreaPlaces.count { it.category == "FOOD" } }
     val pitStopsCount = remember(activeAreaPlaces) { activeAreaPlaces.count { PlaceTypeVisuals.isPitStop(it.category) } }
-    val savedCount = remember(activeAreaPlaces) { activeAreaPlaces.count { it.isSaved } }
+    val savedCount = globalSavedCount ?: remember(activeAreaPlaces) { activeAreaPlaces.count { it.isSaved } }
 
     if (showCustomFoodDialog) {
         CustomFoodSpecDialog(
@@ -153,31 +164,32 @@ fun ExploreScreen(
         )
     }
 
+    val namedPlaces = remember(activeAreaPlaces) { activeAreaPlaces.filter { it.name.isNotBlank() } }
+    val topSight = remember(namedPlaces) {
+        namedPlaces.filter { it.category == "TOURIST" }
+            .maxByOrNull { (if (it.reviewCount > 0 || it.googleRatingCount > 0) it.ratingSignal * 2f else 0f) + (it.reviewCount * 0.4f) - (it.distanceKm.toFloat() * 0.2f) }
+    }
+    val quickBite = remember(namedPlaces, prefs.activeFoodSpecs) {
+        namedPlaces.filter { it.category == "FOOD" }
+            .maxByOrNull { p ->
+                val specBonus = if (prefs.activeFoodSpecs.any { "${p.name} ${p.cuisine} ${p.dietaryTags}".contains(it, ignoreCase = true) }) 3f else 0f
+                val ratingScore = if (p.reviewCount > 0 || p.googleRatingCount > 0) p.ratingSignal else 0f
+                specBonus + ratingScore + (p.menuCount * 0.25f) - (p.distanceKm.toFloat() * 0.35f)
+            }
+    }
+    val topStay = remember(namedPlaces) {
+        namedPlaces.filter { it.category == "STAY" }
+            .maxByOrNull { p -> (if (p.reviewCount > 0 || p.googleRatingCount > 0) p.ratingSignal else 0f) + (p.reviewCount * 0.3f) - (p.distanceKm.toFloat() * 0.2f) }
+    }
+    val nearestPitStop = remember(namedPlaces) {
+        namedPlaces.filter { PlaceTypeVisuals.isPitStop(it.category) }.minByOrNull { it.distanceKm }
+    }
+
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val isShortHeight = maxHeight < 500.dp
-        val heroHeight = if (isShortHeight) 162.dp else 212.dp
         val columns = when {
             maxWidth >= 1000.dp -> 3
             maxWidth >= 600.dp -> 2
             else -> 1
-        }
-        val activePrefCount = remember(prefs) {
-            prefs.activeFoodSpecs.size +
-                prefs.avoidTags.size +
-                prefs.preferredCuisines.size +
-                (if (prefs.spicePreference != "Any") 1 else 0) +
-                (if (prefs.pricePreference != "Any") 1 else 0) +
-                (if (prefs.customFoodKeyword.isNotBlank()) 1 else 0)
-        }
-        val prefSummary = remember(prefs) {
-            buildList {
-                addAll(prefs.activeFoodSpecs.take(2))
-                if (prefs.avoidTags.isNotEmpty()) add("No ${prefs.avoidTags.first().removePrefix("No ")}")
-                if (prefs.spicePreference != "Any") add("${prefs.spicePreference} spice")
-                if (prefs.pricePreference != "Any") add(prefs.pricePreference)
-                if (prefs.preferredCuisines.isNotEmpty()) add(prefs.preferredCuisines.first())
-                if (prefs.customFoodKeyword.isNotBlank()) add(prefs.customFoodKeyword)
-            }.joinToString(" · ")
         }
 
         PullToRefreshBox(
@@ -194,805 +206,542 @@ fun ExploreScreen(
         ) {
             LazyColumn(
                 modifier = Modifier
-                    .fillMaxSize()
                     .widthIn(max = 1200.dp)
+                    .fillMaxSize()
                     .align(Alignment.TopCenter),
-                contentPadding = PaddingValues(bottom = 32.dp)
+                contentPadding = PaddingValues(top = 10.dp, bottom = 28.dp)
             ) {
-                // Editorial Atlas Hero Header
+                // 1. Calm Single-Row Top Bar: Area Picker + Live Tour Pill + Tools Sheet
                 item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(heroHeight)
-                            .clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp))
-                    ) {
-                    GuardedDrawableImage(
-                        drawableRes = R.drawable.img_hero_atlas,
-                        contentDescription = "Roam Scout coastal atlas banner",
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color(0x5A072E2B),
-                                        Color(0xB8072E2B),
-                                        Color(0xE8072E2B)
-                                    )
-                                )
-                            )
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        text = "Roam Scout",
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = Color.White
-                                    )
-                                    if (scoutProgress.isScanning) {
-                                        PulsingLiveDot(color = Color(0xFFF5A46C))
-                                    }
-                                }
-                                Text(
-                                    text = "Offline-first discovery · sandboxed digest",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.86f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onOpenTourMode()
-                                    },
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (tourModeActive) MaterialTheme.colorScheme.secondary else Color.White.copy(alpha = 0.22f),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("explore_tour_mode_button")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Route,
-                                            contentDescription = "Open Tour Mode",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = if (tourModeActive) "Live" else "Tour",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = Color.White
-                                        )
-                                    }
-                                }
-                                StatusPill(
-                                    isOffline = networkStatus.effectiveOffline,
-                                    forcedOffline = prefs.offlineMode,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onToggleOffline()
-                                    }
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onOpenAreaPicker()
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                color = Color.White.copy(alpha = 0.95f),
-                                shadowElevation = 3.dp,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 52.dp)
-                                    .testTag("area_picker_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primaryContainer),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.EditLocationAlt,
-                                            contentDescription = "Change approximate area",
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = prefs.centerLabel,
-                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                            color = Color(0xFF11201F),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = "${Formatters.distance(prefs.radiusKm, prefs.distanceUnit)} radius · Tap to switch",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = Color(0xFF425451),
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
-
-                            val spinTransition = rememberInfiniteTransition(label = "radar_spin")
-                            val spinAngle by spinTransition.animateFloat(
-                                initialValue = 0f,
-                                targetValue = 360f,
-                                animationSpec = infiniteRepeatable(
-                                    animation = tween(1600, easing = FastOutSlowInEasing),
-                                    repeatMode = RepeatMode.Restart
-                                ),
-                                label = "radar_angle"
-                            )
-
-                            Button(
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onDeepScout()
-                                },
-                                enabled = !scoutProgress.isScanning,
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.secondary,
-                                    contentColor = MaterialTheme.colorScheme.onSecondary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                modifier = Modifier
-                                    .heightIn(min = 52.dp)
-                                    .testTag("deep_scout_button")
-                            ) {
-                                if (scoutProgress.isScanning) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.onSecondary
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.Rounded.Radar,
-                                        contentDescription = null,
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .rotate(if (scoutProgress.isScanning) spinAngle else 0f)
-                                    )
-                                }
-                                Spacer(Modifier.width(6.dp))
-                                Text("Scout", style = MaterialTheme.typography.labelLarge)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Offline Data Cache Indicator (local maps & stored summaries)
-            item {
-                OfflineDataCacheCard(
-                    cachedAreas = cachedAreas,
-                    summaries = storedSummaries,
-                    totalPlaces = totalStoredPlaces,
-                    isOffline = networkStatus.effectiveOffline,
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onOpenCacheDetails()
-                    },
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-            }
-
-            // Live Scan Progress Strip
-            item {
-                AnimatedVisibility(
-                    visible = scoutProgress.isScanning,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = scoutProgress.activeTask.ifBlank { "Scanning nearby places..." },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                if (scoutProgress.totalJobs > 0) {
-                                    Text(
-                                        text = "${scoutProgress.completedJobs}/${scoutProgress.totalJobs}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            if (scoutProgress.totalJobs > 0) {
-                                LinearProgressIndicator(
-                                    progress = {
-                                        (scoutProgress.completedJobs.toFloat() / scoutProgress.totalJobs.toFloat())
-                                            .coerceIn(0f, 1f)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Interactive Area KPI Pulse Strip
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    InteractiveStatChip(
-                        label = "Sights",
-                        count = sightsCount,
-                        icon = Icons.Rounded.Museum,
-                        selected = selectedFilter == ExploreFilter.TOURIST,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectFilter(if (selectedFilter == ExploreFilter.TOURIST) ExploreFilter.ALL else ExploreFilter.TOURIST)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    InteractiveStatChip(
-                        label = "Food",
-                        count = foodCount,
-                        icon = Icons.Rounded.Restaurant,
-                        selected = selectedFilter == ExploreFilter.FOOD,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectFilter(if (selectedFilter == ExploreFilter.FOOD) ExploreFilter.ALL else ExploreFilter.FOOD)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    InteractiveStatChip(
-                        label = "Stops",
-                        count = pitStopsCount,
-                        icon = Icons.Rounded.LocalGasStation,
-                        selected = selectedFilter == ExploreFilter.PIT_STOPS,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectFilter(if (selectedFilter == ExploreFilter.PIT_STOPS) ExploreFilter.ALL else ExploreFilter.PIT_STOPS)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    InteractiveStatChip(
-                        label = "Saved",
-                        count = savedCount,
-                        icon = Icons.Rounded.Bookmark,
-                        selected = selectedFilter == ExploreFilter.SAVED,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onSelectFilter(if (selectedFilter == ExploreFilter.SAVED) ExploreFilter.ALL else ExploreFilter.SAVED)
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            // Auto-Summary Hero Card
-            item {
-                AutoSummaryHeroCard(
-                    summary = summary,
-                    areaLabel = prefs.centerLabel,
-                    activeSpecs = prefs.activeFoodSpecs,
-                    customKeyword = prefs.customFoodKeyword,
-                    isOffline = networkStatus.effectiveOffline,
-                    isScanning = scoutProgress.isScanning,
-                    onRefreshClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDeepScout()
-                    },
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                )
-            }
-
-            // Persistent Menu Preferences Prompt Bar
-            item {
-                Surface(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onOpenMenuPrefs()
-                    },
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (activePrefCount > 0) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
-                    else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(
-                        1.dp,
-                        if (activePrefCount > 0) MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
-                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = 10.dp)
-                        .heightIn(min = 52.dp)
-                        .testTag("explore_menu_prefs_banner")
-                ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (activePrefCount > 0) MaterialTheme.colorScheme.secondary
-                                    else MaterialTheme.colorScheme.primary
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.RestaurantMenu,
-                                contentDescription = "Menu Preferences",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (activePrefCount > 0) "Menu preferences active ($activePrefCount)" else "Set your menu preferences",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = prefSummary.ifBlank { "Dietary, allergens, spice & favorite cuisines" },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Text(
-                            text = if (activePrefCount > 0) "Edit" else "Set",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (activePrefCount > 0) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-
-            // Search bar + Food Prefs toggle button
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = onSearchQueryChange,
-                        placeholder = { Text("Search sights, cuisines, dishes…") },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { onSearchQueryChange("") }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Clear filter")
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                            focusedContainerColor = MaterialTheme.colorScheme.surface
-                        ),
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("explore_search_input")
-                    )
-
-                    Surface(
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            showFoodPrefs = !showFoodPrefs
-                        },
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (showFoodPrefs || prefs.activeFoodSpecs.isNotEmpty()) {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (showFoodPrefs || prefs.activeFoodSpecs.isNotEmpty()) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant
-                            }
-                        ),
-                        modifier = Modifier
-                            .size(54.dp)
-                            .testTag("toggle_food_specs_button")
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Rounded.Tune,
-                                contentDescription = "Toggle food preferences",
-                                tint = if (showFoodPrefs || prefs.activeFoodSpecs.isNotEmpty()) {
-                                    MaterialTheme.colorScheme.onSecondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-
-            // Expandable Food Specifications Panel
-            item {
-                AnimatedVisibility(
-                    visible = showFoodPrefs,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically()
-                ) {
-                    Column(modifier = Modifier.padding(bottom = 8.dp)) {
-                        Text(
-                            text = "Dietary & dish match (auto-checks menus & reviews)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                        )
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            item {
-                                FilterChip(
-                                    selected = prefs.customFoodKeyword.isNotBlank(),
-                                    onClick = { showCustomFoodDialog = true },
-                                    label = { Text(prefs.customFoodKeyword.ifBlank { "Custom dish" }) },
-                                    leadingIcon = {
-                                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.secondary,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onSecondary
-                                    ),
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("custom_food_spec_chip")
-                                )
-                            }
-                            items(FoodSpecsCatalog.presets) { spec ->
-                                val active = spec in prefs.activeFoodSpecs
-                                FilterChip(
-                                    selected = active,
-                                    onClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onToggleFoodSpec(spec)
-                                    },
-                                    label = { Text(spec) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
-                                    ),
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Category Filter Chips
-            item {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(ExploreFilter.entries) { filter ->
-                        val selected = filter == selectedFilter
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelectFilter(filter)
-                            },
-                            label = { Text(filter.label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = MaterialTheme.colorScheme.primary,
-                                selectedLabelColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("filter_chip_${filter.name.lowercase()}")
-                        )
-                    }
-                }
-            }
-
-            // Interactive Sort Bar
-            item {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    item {
-                        Icon(
-                            Icons.Rounded.Sort,
-                            contentDescription = "Sort order",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .padding(end = 2.dp)
-                        )
-                    }
-                    items(ExploreSort.entries) { sort ->
-                        val active = sort == selectedSort
                         Surface(
                             onClick = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onSelectSort(sort)
+                                onOpenAreaPicker()
                             },
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (active) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent,
-                            border = BorderStroke(
-                                1.dp,
-                                if (active) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)
-                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 50.dp)
+                                .testTag("area_picker_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.EditLocationAlt,
+                                        contentDescription = "Change area",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(
+                                            text = prefs.centerLabel,
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (scoutProgress.isScanning) {
+                                            PulsingLiveDot(color = MaterialTheme.colorScheme.secondary)
+                                        }
+                                    }
+                                    Text(
+                                        text = "${Formatters.distance(prefs.radiusKm, prefs.distanceUnit)} · ${if (networkStatus.effectiveOffline) "Offline cache" else "Live · Tap to switch"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        val tourBg = if (tourModeActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                        val tourFg = if (tourModeActive) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onSecondary
+                        Surface(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenTourMode()
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            color = tourBg,
+                            modifier = Modifier
+                                .heightIn(min = 50.dp)
+                                .testTag("explore_tour_mode_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Route,
+                                    contentDescription = "Open Live Tour Map",
+                                    tint = tourFg,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Text(
+                                    text = if (tourModeActive) "LIVE" else "Tour",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = tourFg
+                                )
+                            }
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenTools()
+                            },
+                            modifier = Modifier
+                                .size(50.dp)
+                                .testTag("explore_tools_button")
+                        ) {
+                            Icon(Icons.Rounded.GridView, contentDescription = "All Tools & Settings")
+                        }
+                    }
+                }
+
+                // 2. Single Search Bar + Compact Scout Trigger + Menu Prefs Button
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = onSearchQueryChange,
+                            placeholder = { Text("Search places, dishes, stays…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { onSearchQueryChange("") }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+                                focusedContainerColor = MaterialTheme.colorScheme.surface
                             ),
                             modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("sort_chip_${sort.name.lowercase()}")
+                                .weight(1f)
+                                .testTag("explore_search_input")
+                        )
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenMenuPrefs()
+                            },
+                            modifier = Modifier
+                                .size(50.dp)
+                                .testTag("explore_menu_prefs_banner")
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = sort.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (active) MaterialTheme.colorScheme.onTertiaryContainer
-                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                            Icon(Icons.Rounded.Tune, contentDescription = "Menu preferences")
+                        }
+
+                        Button(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onDeepScout()
+                            },
+                            enabled = !scoutProgress.isScanning,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 50.dp)
+                                .testTag("deep_scout_button")
+                        ) {
+                            if (scoutProgress.isScanning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Radar, contentDescription = "Deep Scout area", modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text("Scout", maxLines = 1)
+                        }
+                    }
+                }
+
+                // 3. Easy 1-Tap Smart Suggestions Row
+                item {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.testTag("explore_smart_suggestions_row")
+                    ) {
+                        if (topSight != null) {
+                            item {
+                                SmartPickChip(
+                                    label = "Top Sight: ${topSight.name}",
+                                    icon = Icons.Rounded.Museum,
+                                    onClick = { onPlaceClick(topSight.id) }
+                                )
+                            }
+                        }
+                        if (quickBite != null) {
+                            item {
+                                SmartPickChip(
+                                    label = "Best Bite: ${quickBite.name}",
+                                    icon = Icons.Rounded.Restaurant,
+                                    onClick = { onPlaceClick(quickBite.id) }
+                                )
+                            }
+                        }
+                        if (topStay != null) {
+                            item {
+                                SmartPickChip(
+                                    label = "Stay: ${topStay.name}",
+                                    icon = Icons.Rounded.Hotel,
+                                    onClick = { onPlaceClick(topStay.id) }
+                                )
+                            }
+                        }
+                        if (nearestPitStop != null) {
+                            item {
+                                SmartPickChip(
+                                    label = "Pit Stop (${Formatters.distance(nearestPitStop.distanceKm, prefs.distanceUnit)})",
+                                    icon = Icons.Rounded.LocalGasStation,
+                                    onClick = { onPlaceClick(nearestPitStop.id) }
+                                )
+                            }
+                        }
+                        if (activeAreaPlaces.isNotEmpty()) {
+                            item {
+                                SmartPickChip(
+                                    label = "Surprise Me",
+                                    icon = Icons.Rounded.Casino,
+                                    highlighted = true,
+                                    onClick = {
+                                        val pool = activeAreaPlaces.filter { it.reviewCount > 0 || it.menuCount > 0 }.ifEmpty { activeAreaPlaces }
+                                        val idx = ((System.currentTimeMillis() / 1000L) % pool.size).toInt().coerceIn(0, pool.lastIndex)
+                                        onPlaceClick(pool[idx].id)
+                                    }
                                 )
                             }
                         }
                     }
                 }
-            }
 
-            // Section Header
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${places.size} ${selectedFilter.label} · ${selectedSort.label}",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    if (!networkStatus.effectiveOffline) {
-                        OutlinedButton(
-                            onClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onScanArea()
-                            },
-                            enabled = !scoutProgress.isScanning,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("scan_area_button")
-                        ) {
-                            Icon(Icons.Rounded.TravelExplore, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("Refresh")
+                // 4. Compact Category Chips Row (with live counts)
+                item {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(ExploreFilter.entries) { filter ->
+                            val selected = filter == selectedFilter
+                            val count = when (filter) {
+                                ExploreFilter.ALL -> activeAreaPlaces.size
+                                ExploreFilter.TOURIST -> sightsCount
+                                ExploreFilter.STAYS -> staysCount
+                                ExploreFilter.FOOD -> foodCount
+                                ExploreFilter.PIT_STOPS -> pitStopsCount
+                                ExploreFilter.SAVED -> savedCount
+                            }
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectFilter(filter)
+                                },
+                                label = { Text("${filter.label} ($count)") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("filter_chip_${filter.name.lowercase()}")
+                            )
                         }
                     }
                 }
-            }
 
-            if (places.isEmpty()) {
+                // 5. Compact Results Header + Collapsible Brief + Sort Dropdown
                 item {
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 28.dp, vertical = 36.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(68.dp)
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                Icons.Rounded.TravelExplore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(34.dp)
+                            Text(
+                                text = "${places.size} ${selectedFilter.label}",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
                             )
-                        }
-                        Spacer(Modifier.height(14.dp))
-                        Text(
-                            text = if (selectedFilter == ExploreFilter.SAVED) "No saved places yet" else "No matching places cached",
-                            style = MaterialTheme.typography.titleMedium,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = if (selectedFilter == ExploreFilter.SAVED) {
-                                "Tap the bookmark icon on any landmark or food spot to pin it for offline travel."
-                            } else {
-                                "Pull down to scan nearby, or widen your area radius and adjust filters."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        if (!networkStatus.effectiveOffline && selectedFilter != ExploreFilter.SAVED) {
-                            Spacer(Modifier.height(16.dp))
-                            Button(
-                                onClick = onScanArea,
-                                enabled = !scoutProgress.isScanning,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.heightIn(min = 48.dp)
+                            Surface(
+                                onClick = { showBriefDrawer = !showBriefDrawer },
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .semantics { stateDescription = if (showBriefDrawer) "Expanded" else "Collapsed" }
+                                    .testTag("explore_brief_toggle")
                             ) {
-                                Text("Scan ${prefs.centerLabel}")
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(13.dp))
+                                    Text("Brief", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                                    Icon(
+                                        if (showBriefDrawer) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Box {
+                            Surface(
+                                onClick = { showSortMenu = true },
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.testTag("explore_sort_dropdown_button")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.Sort, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Text(selectedSort.label, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
+                                ExploreSort.entries.forEach { sort ->
+                                    DropdownMenuItem(
+                                        text = { Text(sort.label) },
+                                        leadingIcon = if (sort == selectedSort) {
+                                            { Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                                        } else null,
+                                        onClick = {
+                                            onSelectSort(sort)
+                                            showSortMenu = false
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            } else {
-                val placeRows = places.chunked(columns)
-                items(placeRows, key = { row -> row.joinToString("_") { it.id } }) { rowPlaces ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+
+                // Expandable Area Brief + Offline Data Cache (keeps main list uncluttered!)
+                item {
+                    AnimatedVisibility(
+                        visible = showBriefDrawer,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
                     ) {
-                        rowPlaces.forEach { place ->
-                            PlaceCard(
-                                place = place,
-                                unit = prefs.distanceUnit,
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AutoSummaryHeroCard(
+                                summary = summary,
+                                areaLabel = prefs.centerLabel,
                                 activeSpecs = prefs.activeFoodSpecs,
-                                onClick = { onPlaceClick(place.id) },
-                                onToggleSave = {
+                                customKeyword = prefs.customFoodKeyword,
+                                isOffline = networkStatus.effectiveOffline,
+                                isScanning = scoutProgress.isScanning,
+                                onRefreshClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onToggleSave(place.id, place.isSaved)
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .animateItem()
+                                    onDeepScout()
+                                }
+                            )
+                            OfflineDataCacheCard(
+                                cachedAreas = cachedAreas,
+                                summaries = storedSummaries,
+                                totalPlaces = totalStoredPlaces,
+                                isOffline = networkStatus.effectiveOffline,
+                                onClick = onOpenCacheDetails
                             )
                         }
-                        repeat(columns - rowPlaces.size) {
-                            Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+
+                // 6. Immediate Place Cards Grid / List
+                if (places.isEmpty()) {
+                    item {
+                        val hasFilterOrSearch = searchQuery.isNotBlank() || (selectedFilter == ExploreFilter.FOOD && prefs.activeFoodSpecs.isNotEmpty())
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 28.dp, vertical = 40.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(18.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.TravelExplore,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = when {
+                                    selectedFilter == ExploreFilter.SAVED -> "No saved places yet"
+                                    hasFilterOrSearch && activeAreaPlaces.isNotEmpty() -> "No matches for current filters"
+                                    else -> "No places found nearby"
+                                },
+                                style = MaterialTheme.typography.titleMedium,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = when {
+                                    selectedFilter == ExploreFilter.SAVED -> "Bookmark any spot to pin it for offline travel."
+                                    hasFilterOrSearch && activeAreaPlaces.isNotEmpty() -> "Try clearing your search or adjusting dietary filters."
+                                    else -> "Tap Scan to discover sights, dining, stays & pit stops around ${prefs.centerLabel}."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            if (hasFilterOrSearch && activeAreaPlaces.isNotEmpty()) {
+                                Spacer(Modifier.height(14.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        onSearchQueryChange("")
+                                        onSelectFilter(ExploreFilter.ALL)
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Clear Filters")
+                                }
+                            } else if (!networkStatus.effectiveOffline && selectedFilter != ExploreFilter.SAVED) {
+                                Spacer(Modifier.height(14.dp))
+                                Button(
+                                    onClick = onScanArea,
+                                    enabled = !scoutProgress.isScanning,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Scan ${prefs.centerLabel}")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val placeRows = places.chunked(columns)
+                    items(placeRows, key = { row -> row.joinToString("_") { it.id } }) { rowPlaces ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Max)
+                                .padding(horizontal = 16.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowPlaces.forEach { place ->
+                                PlaceCard(
+                                    place = place,
+                                    unit = prefs.distanceUnit,
+                                    activeSpecs = prefs.activeFoodSpecs,
+                                    onClick = { onPlaceClick(place.id) },
+                                    onToggleSave = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onToggleSave(place.id, place.isSaved)
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .animateItem()
+                                )
+                            }
+                            repeat(columns - rowPlaces.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
             }
         }
     }
-    }
 }
 
 @Composable
-private fun InteractiveStatChip(
+private fun SmartPickChip(
     label: String,
-    count: Int,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    highlighted: Boolean = false,
+    onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(999.dp),
+        color = if (highlighted) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+            1.dp,
+            if (highlighted) MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         ),
-        shadowElevation = if (selected) 2.dp else 0.dp,
-        modifier = modifier
-            .heightIn(min = 60.dp)
-            .testTag("kpi_chip_${label.lowercase()}")
+        modifier = Modifier.heightIn(min = 48.dp)
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+        Row(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = label,
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "$count",
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                contentDescription = null,
+                tint = if (highlighted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 200.dp)
             )
         }
     }
@@ -1012,7 +761,7 @@ private fun PulsingLiveDot(color: Color) {
     )
     Box(
         modifier = Modifier
-            .size(10.dp)
+            .size(9.dp)
             .clip(CircleShape)
             .background(color.copy(alpha = alpha))
     )
