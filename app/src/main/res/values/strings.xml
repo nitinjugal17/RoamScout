@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">Roam Scout</string>
+    <string name="nav_explore">Explore</string>
+    <string name="nav_map">Map</string>
+    <string name="nav_plan">Plan</string>
+    <string name="nav_scout">Scout</string>
+    <string name="nav_settings">Settings</string>
+    <string name="welcome_title">Explore smarter, online or off</string>
+    <string name="welcome_subtitle">Roam Scout discovers nearby sights and food spots, extracts menus and reviews inside an isolated sandbox, and summarizes highlights right on your device.</string>
+    <string name="action_use_location">Use approximate location</string>
+    <string name="action_search_area">Search a city instead</string>
+    <string name="offline_mode_label">Offline</string>
+    <string name="online_status_label">Online</string>
+    <string name="deep_scout_action">Deep Scout</string>
+    <string name="cache_area_action">Cache Area Offline</string>
+    <string name="error_no_network_cached">You are offline. Showing your cached discoveries.</string>
+    <string name="empty_places_title">No places discovered yet</string>
+    <string name="empty_places_subtitle">Tap Scan Area or move your approximate center pin on the map to uncover nearby landmarks and food spots.</string>
+    <string name="action_scan_area">Scan Area</string>
+    <string name="action_tour_mode">Tour Mode</string>
+</resources>

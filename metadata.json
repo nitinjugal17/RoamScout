@@ -1,0 +1,6 @@
+{
+  "name": "Roam Scout",
+  "description": "Hardened, minified offline-first travel and dining discovery app with sandboxed Obscura extraction, multi-layer OpenStreetMap caching, on-device MediaPipe LLM summarization, and revamped interactive planning UX.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
